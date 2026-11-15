@@ -99,7 +99,7 @@ async def _docker_start(name: str) -> Dict[str, Any]:
     )
 
 
-async def _docker_run() -> Dict[str, Any]:
+def _docker_run_command() -> list[str]:
     config_dir = str(Path(settings.searxng_config_dir).expanduser())
     host_port = settings.searxng_host_port
     name = settings.searxng_container_name
@@ -111,12 +111,16 @@ async def _docker_run() -> Dict[str, Any]:
         "--name",
         name,
         "-p",
-        f"{host_port}:8080",
+        f"127.0.0.1:{host_port}:8080",
         "-v",
         f"{config_dir}:/etc/searxng:rw",
         image,
     ]
-    return await _run_cmd(cmd, timeout=settings.searxng_autowake_cmd_timeout)
+    return cmd
+
+
+async def _docker_run() -> Dict[str, Any]:
+    return await _run_cmd(_docker_run_command(), timeout=settings.searxng_autowake_cmd_timeout)
 
 
 async def _wait_healthy() -> Dict[str, Any]:

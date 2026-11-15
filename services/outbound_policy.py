@@ -155,8 +155,14 @@ class OutboundPolicy:
     @staticmethod
     def _is_public(value: str) -> bool:
         address = ipaddress.ip_address(value)
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-            address = address.ipv4_mapped
+        if isinstance(address, ipaddress.IPv6Address):
+            if address.ipv4_mapped:
+                address = address.ipv4_mapped
+            elif (0 < int(address) < (1 << 32)
+                  or int(address) >> 32 == 0xffff0000):
+                # IPv4-compatible and IPv4-translated destinations inherit
+                # the embedded IPv4 address policy.
+                address = ipaddress.IPv4Address(int(address) & 0xffffffff)
         return address.is_global
 
 

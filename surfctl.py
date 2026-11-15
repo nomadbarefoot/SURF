@@ -292,11 +292,12 @@ def build_headers(
     headers: dict[str, str],
     profile: str = "web",
 ) -> dict[str, str]:
+    from config.settings import get_settings
+
     request_headers = {"User-Agent": "surfctl/stdio"}
     if data is not None:
         request_headers["Content-Type"] = "application/json"
-    key_env = PROFILE_KEY_ENVS.get(profile)
-    token = os.getenv(key_env) if key_env else None
+    token = get_settings().profile_keys().get(profile)
     if token:
         request_headers["Authorization"] = f"Bearer {token}"
     request_headers.update(headers)
@@ -447,6 +448,7 @@ def mcp_lifespan(profile: str, *, embedded: bool = False):
 
 
 def build_mcp_server(profile: str = "web", *, embedded: bool = False):
+    from config.settings import get_settings
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
 
@@ -455,12 +457,7 @@ def build_mcp_server(profile: str = "web", *, embedded: bool = False):
     full_access = profiles != ("web",)
 
     instructions = profile_instructions(profile)
-    allowed_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
-    allowed_hosts.extend(
-        host.strip()
-        for host in os.getenv("SURF_MCP_ALLOWED_HOSTS", "").split(",")
-        if host.strip()
-    )
+    allowed_hosts = get_settings().ingress_allowed_hosts()
 
     mcp = FastMCP(
         f"SURF {'+'.join(profiles)}",

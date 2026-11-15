@@ -11,6 +11,7 @@ from config.settings import get_settings
 from core.foundation import (
     LoggingMiddleware,
     SecurityMiddleware,
+    HostAllowlistMiddleware,
     RequestSizeLimitMiddleware,
     RateLimitMiddleware,
     ErrorHandlingMiddleware,
@@ -114,11 +115,12 @@ app.add_middleware(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=settings.cors_methods,
     allow_headers=settings.cors_headers,
     expose_headers=["X-Request-ID", "X-Response-Time"]
 )
+app.add_middleware(HostAllowlistMiddleware)
 
 # Include routers
 app.include_router(session_controller.router, prefix="/sessions", tags=["Sessions"])

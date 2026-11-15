@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     finance_key: Optional[str] = Field(default=None, repr=False)
     ops_key: Optional[str] = Field(default=None, repr=False)
     keyless_web_enabled: bool = Field(default=False)
+    # Extra inbound Host authorities, e.g. surf:17777 or surf:* for Compose.
+    mcp_allowed_hosts: List[str] = Field(default=[])
     # Readiness js_predicate runs caller-supplied JavaScript in the page
     # context, which can exfiltrate whatever the session's cookies can reach.
     # Off by default; enable only for trusted callers.
@@ -298,6 +300,19 @@ class Settings(BaseSettings):
 
     def allows_keyless_web(self) -> bool:
         return self.is_loopback_host() or self.keyless_web_enabled
+
+    def ingress_allowed_hosts(self) -> List[str]:
+        """One Host allowlist for both REST and MCP rebinding protection."""
+        return [
+            "127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*",
+            "[::1]", "[::1]:*", *self.mcp_allowed_hosts,
+        ]
+
+    @validator("mcp_allowed_hosts", pre=True)
+    def parse_mcp_allowed_hosts(cls, value: Any) -> List[str]:
+        if isinstance(value, str):
+            return [host.strip() for host in value.split(",") if host.strip()]
+        return value
 
     @validator("block_resources", pre=True)
     def parse_block_resources(cls, v: Any) -> List[str]:

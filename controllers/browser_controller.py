@@ -6,6 +6,7 @@ import structlog
 from core.foundation import get_current_user, get_browser_service, get_session_service
 from core.foundation import BrowserOperationError, SessionNotFoundError, SessionBusyError, ValidationError
 from services.outbound_policy import OutboundPolicyError
+from services.request_guard import admit_request
 from models.schemas import (
     NavigateRequest, ExtractRequest, InteractRequest, ScreenshotRequest,
     NavigationResponse, ExtractResponse, InteractResponse, ScreenshotResponse,
@@ -60,6 +61,7 @@ async def navigate(
     user: Dict[str, Any] = Depends(get_current_user)
 ):
     """Navigate to a URL with intelligent waiting"""
+    admit_request(url=str(request.url))
 
     try:
         async with session_service.session_operation(request.session_id, "navigate") as session:
@@ -593,6 +595,7 @@ async def _execute_operation(operation: dict, session, browser_service) -> dict:
         op_type = operation.get("type")
         
         if op_type == "navigate":
+            admit_request(url=operation["url"])
             wait_until = operation.get("wait_until", "domcontentloaded")
             if isinstance(wait_until, str):
                 from models.schemas import WaitUntil

@@ -66,11 +66,13 @@ class FakeDownloads:
     def __init__(self, root: Path):
         self.root = root
         self.calls = 0
+        self.paths = {}
 
     async def save_bytes(self, content, filename, **_kwargs):
         self.calls += 1
         path = self.root / filename
         path.write_bytes(content)
+        self.paths[f"dl_{self.calls:012d}"] = path
         return {
             "download_id": f"dl_{self.calls:012d}",
             "filename": filename,
@@ -78,6 +80,17 @@ class FakeDownloads:
             "absolute_path": str(path),
             "size_bytes": len(content),
             "content_type": "text/markdown; charset=utf-8",
+        }
+
+    def path_for(self, download_id):
+        return self.paths[download_id]
+
+    def register_artifact(self, path, *, content_type, filename=None):
+        return {
+            "artifact_id": f"art_{self.calls:032x}",
+            "filename": filename or Path(path).name,
+            "content_type": content_type,
+            "content_url": f"/artifacts/art_{self.calls:032x}/content",
         }
 
 
@@ -234,9 +247,9 @@ async def test_service_bounds_inline_content_keeps_full_artifact_and_caches(
 
     assert first["truncated"] is True
     assert "truncated" in first["content"]
-    artifact_text = Path(first["artifact"]["absolute_path"]).read_text()
+    artifact_text = downloads.path_for("dl_000000000001").read_text()
     assert "Second line" in artifact_text
-    assert first["artifact"]["content_url"].startswith("/downloads/dl_")
+    assert first["artifact"]["content_url"].startswith("/artifacts/art_")
     # Second call must be served from cache: no new info extraction.
     assert info_calls == 1
     assert fetch.calls == 1

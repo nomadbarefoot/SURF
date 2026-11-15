@@ -42,7 +42,10 @@ logger = structlog.get_logger()
 class BrowserService:
     """Enhanced browser operations service with improved error handling and performance"""
     
-    def __init__(self):
+    def __init__(self, session_service=None):
+        self._session_service = session_service
+        if session_service is not None:
+            session_service.register_close_hook(self.cleanup_session)
         self.initialized = False
         from services.download_service import DownloadService
         self.artifact_service = DownloadService()
@@ -56,8 +59,12 @@ class BrowserService:
     
     async def initialize(self) -> None:
         """Initialize browser service"""
+        if self._session_service is None:
+            from core.foundation import get_session_service
+            self._session_service = await get_session_service()
+        self._session_service.register_close_hook(self.cleanup_session)
         self.initialized = True
-        
+
         # Start resource monitoring
         resource_monitor.start_monitoring(interval=30)
         
@@ -73,6 +80,12 @@ class BrowserService:
             capture["page"].remove_listener("console", capture["listener"])
             capture["page"].remove_listener("close", capture["close_listener"])
         self.console_captures.clear()
+        tasks = [task for capture in self.network_captures.values() for task in capture["tasks"]]
+        for capture in list(self.network_captures.values()):
+            self._remove_network_listener(None, capture)
+        self.network_captures.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         
         logger.info("Browser service cleaned up")
 
@@ -820,7 +833,9 @@ class BrowserService:
         capture = {
             "enabled": True,
             "filters": filters,
-            "events": deque(maxlen=500)
+            "events": deque(maxlen=500),
+            "page": page,
+            "tasks": set()
         }
         async def capture_response(response):
             try:
@@ -843,7 +858,11 @@ class BrowserService:
                 logger.debug("Network capture event skipped", error=str(e))
 
         def handler(response):
-            asyncio.create_task(capture_response(response))
+            if not capture["enabled"] or len(capture["tasks"]) >= 500:
+                return
+            task = asyncio.create_task(capture_response(response))
+            capture["tasks"].add(task)
+            task.add_done_callback(capture["tasks"].discard)
 
         old_capture = self.network_captures.get(session.session_id)
         if old_capture:
@@ -877,17 +896,24 @@ class BrowserService:
         """Drop browser-service state tied to a closed session."""
         capture = self.network_captures.pop(session_id, None)
         if capture:
-            capture["enabled"] = False
+            self._remove_network_listener(None, capture)
+        for key in list(self.console_captures):
+            if key.startswith(f"{session_id}:"):
+                capture = self.console_captures.pop(key)
+                capture["page"].remove_listener("console", capture["listener"])
+                capture["page"].remove_listener("close", capture["close_listener"])
 
-    def _remove_network_listener(self, session: SessionData, capture: Dict[str, Any]) -> None:
+    def _remove_network_listener(self, session: Optional[SessionData], capture: Dict[str, Any]) -> None:
+        capture["enabled"] = False
+        for task in capture["tasks"]:
+            task.cancel()
         handler = capture.get("handler")
         if not handler:
             return
         try:
-            page = self._get_page_from_session(session)
-            page.remove_listener("response", handler)
+            capture["page"].remove_listener("response", handler)
         except Exception as e:
-            logger.debug("Network listener cleanup skipped", session_id=session.session_id, error=str(e))
+            logger.debug("Network listener cleanup skipped", session_id=session.session_id if session else None, error=str(e))
     
     async def _enhance_extracted_content(self, content: Dict[str, Any], extract_type: ExtractType) -> Dict[str, Any]:
         """Enhance extracted content with deduplication, type detection, and chunking"""
@@ -1537,6 +1563,8 @@ class BrowserService:
         if not self.initialized:
             raise BrowserOperationError("scroll", "Browser service not initialized")
 
+        if amount is not None:
+            amount = self._scroll_offset(amount)
         page = self._get_page_from_session(session)
         actual_timeout = timeout or session.config.timeout
         deadline = time.time() + (actual_timeout / 1000.0)
@@ -1558,7 +1586,7 @@ class BrowserService:
                 scroll_by = amount or int(viewport_h * 0.8)
                 if direction == "up":
                     scroll_by = -scroll_by
-                await page.evaluate(f"window.scrollBy(0, {scroll_by})")
+                await page.evaluate("offset => window.scrollBy(0, offset)", int(scroll_by))
 
             steps += 1
             await asyncio.sleep(dwell_ms / 1000.0)
@@ -1776,6 +1804,7 @@ class BrowserService:
     ) -> Any:
         """Navigate with retry logic for network issues"""
         
+        wait_until = WaitUntil(wait_until)
         for attempt in range(max_retries):
             try:
                 response = await page.goto(
@@ -2027,12 +2056,20 @@ class BrowserService:
         await element.select_option(value)
         await random_delay(100, 200)
     
+    @staticmethod
+    def _scroll_offset(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValidationError("value", "Scroll offset must be numeric") from exc
+
     async def _perform_scroll(self, element, value: Optional[str], options: Dict[str, Any]) -> None:
         """Perform scroll action"""
+        offset = self._scroll_offset(value) if value is not None else None
         await element.scroll_into_view_if_needed()
         
-        if value:  # Additional scroll offset
-            await element.page.evaluate(f"window.scrollBy(0, {value})")
+        if offset:  # Additional scroll offset
+            await element.page.evaluate("offset => window.scrollBy(0, offset)", offset)
         
         await random_delay(100, 300)
     

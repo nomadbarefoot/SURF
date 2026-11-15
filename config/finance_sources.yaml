@@ -145,9 +145,6 @@ insider:
       headers:
         Referer: "https://www.moneycontrol.com/"
 
-    - name: search_fallback
-      query: "{symbol} NSE insider trading promoter pledge 2026"
-
   US:
     - name: openinsider
       url: "http://openinsider.com/search?q={symbol}&dateRange=custom&startDate=&endDate=&filing_types=&transaction_types=P-Purchase%2CS-Sale&action=1"
@@ -170,9 +167,6 @@ insider:
         type: regex
         pattern: '"file_date":"(\d{4}-\d{2}-\d{2})"'
       freshness_max_days: 7
-
-    - name: search_fallback
-      query: "{symbol} SEC Form 4 insider trading 2026"
 
 # ---------------------------------------------------------------------------
 # finance_corp_actions — buybacks, dividends, splits, delistings
@@ -203,9 +197,6 @@ corp_actions:
         type: regex
         pattern: '"ANNOUNCEMENT_DATE":"(\d{2}/\d{2}/\d{4})"'
       freshness_max_days: 1
-
-    - name: search_fallback
-      query: "{symbol} NSE BSE corporate actions buyback dividend 2026"
 
 # ---------------------------------------------------------------------------
 # finance_macro — sovereign yield, CDS, FX spot, implied vol
@@ -320,6 +311,10 @@ erp:
     - name: damodaran_erp_us
       url: "https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datafile/ctryprem.html"
       selectors:
+        # US country ERP equals the mature-market ERP.
+        erp_country:
+          type: regex
+          pattern: '>United States</td>(?:\s*<td[^>]*>[^<]*</td>){3}\s*<td[^>]*>([\d.]+)%</td>'
         erp_mature:
           type: regex
           pattern: '>United States</td>(?:\s*<td[^>]*>[^<]*</td>){3}\s*<td[^>]*>([\d.]+)%</td>'

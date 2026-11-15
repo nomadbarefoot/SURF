@@ -158,6 +158,9 @@ class Client:
     def add(self, spec: ServerSpec) -> None:
         raise NotImplementedError
 
+    def replace(self, spec: ServerSpec) -> None:
+        self.add(spec)
+
     def remove(self, spec: ServerSpec) -> bool:
         raise NotImplementedError
 
@@ -336,6 +339,8 @@ class Hermes(Client):
         import yaml
 
         text, data = self._load()
+        if spec.name in (data.get("mcp_servers") or {}):
+            text = self._without_entry(text, data, spec)
         lines = text.splitlines()
         if "mcp_servers" not in data:
             if lines and lines[-1].strip():
@@ -360,13 +365,55 @@ class Hermes(Client):
             raise UnsafeConfig(f"{self.path()}: could not insert entry safely")
         _atomic_write(self.path(), new_text)
 
+    def _without_entry(self, text: str, data: dict[str, Any], spec: ServerSpec) -> str:
+        import yaml
+
+        lines = text.splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line.rstrip() == "mcp_servers:"]
+        if len(starts) != 1:
+            raise UnsafeConfig(f"{self.path()}: mcp_servers is not a simple block")
+        start = starts[0]
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].strip() and not lines[i].lstrip().startswith("#")
+                    and not lines[i].startswith(" ")), len(lines))
+        candidates = []
+        for i in range(start + 1, end):
+            line = lines[i]
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            try:
+                key = yaml.safe_load(line.strip())
+            except yaml.YAMLError:
+                continue
+            if isinstance(key, dict) and list(key) == [spec.name] and key[spec.name] is None:
+                candidates.append(i)
+        if len(candidates) != 1:
+            raise UnsafeConfig(f"{self.path()}: entry is not a simple YAML block")
+        first = candidates[0]
+        indent = len(lines[first]) - len(lines[first].lstrip(" "))
+        last = next((i for i in range(first + 1, end)
+                     if lines[i].strip() and not lines[i].lstrip().startswith("#")
+                     and len(lines[i]) - len(lines[i].lstrip(" ")) <= indent), end)
+        result = "".join(lines[:first] + lines[last:])
+        expected = dict(data)
+        expected["mcp_servers"] = dict(data["mcp_servers"])
+        del expected["mcp_servers"][spec.name]
+        try:
+            parsed = yaml.safe_load(result)
+        except yaml.YAMLError as exc:
+            raise UnsafeConfig(f"{self.path()}: unsafe YAML removal") from exc
+        if isinstance(parsed, dict) and parsed.get("mcp_servers") is None:
+            parsed["mcp_servers"] = {}
+        if parsed != expected:
+            raise UnsafeConfig(f"{self.path()}: unsafe YAML removal")
+        return result
+
     def remove(self, spec: ServerSpec) -> bool:
-        if not self.has(spec):
+        text, data = self._load()
+        if spec.name not in (data.get("mcp_servers") or {}):
             return False
-        raise UnsafeConfig(
-            f"remove '{spec.name}' from mcp_servers in {self.path()} by hand "
-            "(automatic removal is not supported for YAML)"
-        )
+        _atomic_write(self.path(), self._without_entry(text, data, spec))
+        return True
 
     def snippet(self, spec: ServerSpec) -> str:
         return "\n".join(["mcp_servers:", *self._block(spec, "  ")])
@@ -380,6 +427,19 @@ class CliClient(Client):
     def detected(self) -> bool:
         return shutil.which(self.binary) is not None
 
+    def replace(self, spec: ServerSpec) -> None:
+        path = self.path()
+        if not path.exists():
+            raise UnsafeConfig(f"{path}: cannot snapshot existing entry")
+        original = path.read_text(encoding="utf-8")
+        # Keep a rollback snapshot before invoking either mutating CLI command.
+        try:
+            self.remove(spec)
+            self.add(spec)
+        except Exception:
+            _atomic_write(path, original)
+            raise
+
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
         return subprocess.run(
             [self.binary, *args], capture_output=True, text=True, timeout=60
@@ -392,6 +452,9 @@ class CliClient(Client):
 
 class ClaudeCode(CliClient):
     key, label, binary = "claude-code", "Claude Code", "claude"
+
+    def path(self) -> Path:
+        return _home() / ".claude.json"
 
     def where(self) -> str:
         return "claude mcp (user scope)"
@@ -451,9 +514,48 @@ class Codex(CliClient):
             env_args = [arg for k, v in spec.env.items() for arg in ("--env", f"{k}={v}")]
             self._check(self._run(["mcp", "add", spec.name, *env_args, "--", *spec.argv]))
             return
-        # No CLI: appending a new table to TOML is always valid.
+        import tomllib
+
+        # Validate the complete document before committing the update.
         text = self.path().read_text(encoding="utf-8") if self.path().exists() else ""
-        _atomic_write(self.path(), text.rstrip("\n") + ("\n\n" if text.strip() else "") + self.snippet(spec) + "\n")
+        new_text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + self.snippet(spec) + "\n"
+        try:
+            tomllib.loads(new_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise UnsafeConfig(f"{self.path()}: unsafe TOML update: {exc}") from exc
+        _atomic_write(self.path(), new_text)
+
+    def replace(self, spec: ServerSpec) -> None:
+        if shutil.which(self.binary):
+            return super().replace(spec)
+        import tomllib
+
+        text = self.path().read_text(encoding="utf-8")
+        original = tomllib.loads(text)
+        lines = text.splitlines(keepends=True)
+        kept = []
+        dropping = False
+        for line in lines:
+            if line.lstrip().startswith("["):
+                try:
+                    header = tomllib.loads(line)
+                except tomllib.TOMLDecodeError:
+                    raise UnsafeConfig(f"{self.path()}: cannot safely locate TOML tables")
+                servers = header.get("mcp_servers", {})
+                dropping = isinstance(servers, dict) and spec.name in servers
+            if not dropping:
+                kept.append(line)
+        candidate = "".join(kept).rstrip("\n") + "\n\n" + self.snippet(spec) + "\n"
+        expected = dict(original)
+        expected["mcp_servers"] = dict(original["mcp_servers"])
+        expected["mcp_servers"][spec.name] = tomllib.loads(self.snippet(spec))["mcp_servers"][spec.name]
+        try:
+            parsed = tomllib.loads(candidate)
+        except tomllib.TOMLDecodeError as exc:
+            raise UnsafeConfig(f"{self.path()}: unsafe TOML replacement") from exc
+        if parsed != expected:
+            raise UnsafeConfig(f"{self.path()}: unsafe TOML replacement")
+        _atomic_write(self.path(), candidate)
 
     def remove(self, spec: ServerSpec) -> bool:
         if not self.has(spec):
@@ -465,13 +567,13 @@ class Codex(CliClient):
 
     def snippet(self, spec: ServerSpec) -> str:
         lines = [
-            f"[mcp_servers.{spec.name}]",
+            f"[mcp_servers.{json.dumps(spec.name, ensure_ascii=False)}]",
             f"command = {json.dumps(spec.command)}",
             f"args = {json.dumps(spec.args)}",
         ]
         if spec.env:
-            lines.append(f"[mcp_servers.{spec.name}.env]")
-            lines.extend(f"{k} = {json.dumps(v)}" for k, v in spec.env.items())
+            lines.append(f"[mcp_servers.{json.dumps(spec.name, ensure_ascii=False)}.env]")
+            lines.extend(f"{json.dumps(k, ensure_ascii=False)} = {json.dumps(v)}" for k, v in spec.env.items())
         return "\n".join(lines)
 
 
@@ -521,12 +623,13 @@ def install(
                 if not force:
                     results.append(Result(client.label, "exists", f"'{spec.name}' already configured; --force replaces it"))
                     continue
-                if not dry_run:
-                    client.remove(spec)
             if dry_run:
                 results.append(Result(client.label, "planned", client.where(), client.snippet(spec)))
                 continue
-            client.add(spec)
+            if force and client.has(spec):
+                client.replace(spec)
+            else:
+                client.add(spec)
             results.append(Result(client.label, "installed", client.where()))
         except UnsafeConfig as exc:
             results.append(Result(client.label, "manual", str(exc), client.snippet(spec)))
@@ -628,7 +731,7 @@ def run(args, *, remove: bool = False) -> int:
                 return 1
         results = install(spec, clients, explicit=explicit, force=args.force, dry_run=args.dry_run)
     print(render(results, spec))
-    return 1 if any(r.status == "failed" for r in results) else 0
+    return 1 if any(r.status == "failed" or (remove and r.status == "manual") for r in results) else 0
 
 
 # Fast-moving dependencies whose breakage comes from the remote site, not from

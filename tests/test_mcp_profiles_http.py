@@ -82,7 +82,9 @@ def test_ui_mcp_requires_ui_key(monkeypatch):
 
 def test_mcp_accepts_only_explicit_extra_service_host(monkeypatch):
     _clear_legacy_auth(monkeypatch)
-    monkeypatch.setenv("SURF_MCP_ALLOWED_HOSTS", "surf:17777")
+    from config import get_settings
+
+    monkeypatch.setattr(get_settings(), "mcp_allowed_hosts", ["surf:17777"])
 
     with TestClient(app, base_url="http://surf:17777") as client:
         allowed = client.post("/mcp/web", json=INITIALIZE, headers=MCP_HEADERS)
@@ -90,7 +92,8 @@ def test_mcp_accepts_only_explicit_extra_service_host(monkeypatch):
         rejected = client.post("/mcp/web", json=INITIALIZE, headers=MCP_HEADERS)
 
     assert allowed.status_code == 200
-    assert rejected.status_code == 421
+    # The REST Host allowlist rejects before the MCP transport's own 421.
+    assert rejected.status_code == 400
 
 
 def test_route_profile_matrix_is_explicit():

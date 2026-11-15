@@ -3,13 +3,14 @@ import hashlib
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import structlog
 
 from config.settings import settings
 from config.paths import resolve_data_path
 from utils.url_security import safe_url_for_log
+from services.outbound_policy import get_outbound_policy
 
 logger = structlog.get_logger()
 
@@ -87,10 +88,18 @@ class AdblockService:
         try:
             import httpx
 
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                return response.text
+            async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                current_url = url
+                for redirects in range(6):
+                    await get_outbound_policy().validate(current_url)
+                    response = await client.get(current_url)
+                    if response.is_redirect:
+                        if redirects == 5:
+                            raise ValueError("Filter list exceeded 5 redirects")
+                        current_url = urljoin(current_url, response.headers["location"])
+                        continue
+                    response.raise_for_status()
+                    return response.text
         except Exception as e:
             logger.warning(
                 "Filter list download failed",

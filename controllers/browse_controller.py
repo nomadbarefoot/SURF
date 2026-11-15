@@ -11,6 +11,7 @@ from core.foundation import (
 from models.schemas import BrowseRequest, BrowseResponse
 from services.browse_service import BrowseService
 from services.outbound_policy import OutboundPolicyError
+from services.request_guard import admit_request
 
 logger = structlog.get_logger()
 router = APIRouter()
@@ -23,6 +24,7 @@ async def browse(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     """One-shot browse: create session, navigate, settle, extract, close."""
+    admit_request(url=str(request.url))
     try:
         result = await browse_service.browse(
             url=str(request.url),
