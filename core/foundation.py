@@ -3,6 +3,7 @@ import time
 import asyncio
 import secrets
 import uuid
+from ipaddress import ip_address
 from typing import Callable, Optional, Dict, Any
 from fastapi import Request, Response, HTTPException, status, Depends
 from fastapi.responses import JSONResponse
@@ -191,6 +192,39 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         return response
 
 
+class HostAllowlistMiddleware(BaseHTTPMiddleware):
+    """Reject untrusted inbound authorities before authentication or CORS."""
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        hosts = request.headers.getlist("host")
+        host = hosts[0] if len(hosts) == 1 else ""
+        allowed_hosts = settings.ingress_allowed_hosts()
+        allowed = host in allowed_hosts
+        if not allowed:
+            base, separator, port = host.rpartition(":")
+            allowed = (
+                bool(separator) and len(port) <= 5 and port.isascii() and port.isdigit()
+                and 0 <= int(port) <= 65535
+                and f"{base}:*" in allowed_hosts
+            )
+        if not allowed:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Host header"})
+        return await call_next(request)
+
+
+def _allows_keyless_request(request: Request) -> bool:
+    if settings.keyless_web_enabled:
+        return True
+    if not settings.is_loopback_host() or request.client is None:
+        return False
+    if "forwarded" in request.headers or "x-forwarded-for" in request.headers:
+        return False
+    try:
+        return ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
+
+
 class SecurityMiddleware(BaseHTTPMiddleware):
     """Security middleware for request validation and protection"""
 
@@ -198,7 +232,12 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         allowed = _route_profiles(request.method, request.url.path)
         principal, invalid_bearer = _request_principal(request)
         if principal is None and "web" in allowed and not invalid_bearer:
-            if settings.allows_keyless_web():
+            if _allows_keyless_request(request):
+                origin = request.headers.get("origin")
+                if origin is not None and origin not in settings.cors_origins:
+                    return JSONResponse(
+                        status_code=403, content={"detail": "Origin is not allowed"}
+                    )
                 principal = {
                     "username": "surf-web",
                     "profile": "web",
@@ -229,14 +268,14 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         
         return response
 
 
 _UI_ONLY_BROWSER_PATHS = frozenset(
-    {"/browser/press-key", "/browser/viewport", "/browser/interact", "/browser/batch"}
+    {"/browser/press-key", "/browser/viewport", "/browser/interact", "/browser/batch",
+     "/browser/download/click"}
 )
 
 

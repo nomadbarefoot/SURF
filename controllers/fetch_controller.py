@@ -7,7 +7,7 @@ import structlog
 from core.foundation import get_current_user, get_fetch_service, get_request_guard, get_session_service, get_download_service, ResourceLimitError, ValidationError
 from models.schemas import FetchRequest, FetchResponse
 from services.fetch_service import FetchService
-from services.request_guard import RequestGuard
+from services.request_guard import RequestGuard, admit_request
 from services.session_service import SessionService
 from services.download_service import DownloadService
 from services.outbound_policy import OutboundPolicyError
@@ -81,7 +81,13 @@ async def fetch_request(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="surf/web permits only a bounded public GET",
             )
-    guard.check_url(str(request.url))
+    admit_request(url=str(request.url), params=request.params, guard=guard)
+    if (user.get("profile") == "browse" and request.session_id
+            and request.method.upper() not in {"GET", "HEAD"}):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="surf/browse permits only GET/HEAD for session-bound fetches",
+        )
     try:
         if request.session_id:
             async with session_service.session_operation(request.session_id, "fetch") as session:

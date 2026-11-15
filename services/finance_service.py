@@ -22,6 +22,8 @@ _SOURCES: Optional[Dict[str, Any]] = None
 
 # Stale ERP cache — Damodaran updates ~annually; hard-fail is wrong
 _ERP_STALE_CACHE: Dict[str, Dict[str, Any]] = {}
+ERP_STALE_CACHE_MAX_SIZE = 64
+NEGATIVE_CACHE_TTL = 600
 
 CACHE_TTL = {
     "consensus": 21600,
@@ -107,7 +109,7 @@ def _confidence(rung_name: str, as_of_str: Optional[str], freshness_max_days: in
         try:
             as_of = date.fromisoformat(as_of_str)
             age = (date.today() - as_of).days
-            if age <= freshness_max_days:
+            if 0 <= age <= freshness_max_days:
                 return "high"
             return "medium"
         except Exception:
@@ -149,7 +151,7 @@ class LadderWalker:
                 if rung_name == "search_fallback":
                     data, as_of = await self._search_rung(rung, symbol, required_fields)
                 else:
-                    data, as_of = await self._fetch_rung(rung, symbol, extra_selectors)
+                    data, as_of = await self._fetch_rung(rung, symbol, extra_selectors, market=market)
 
                 missing = [f for f in required_fields if not data.get(f)]
                 if missing:
@@ -409,9 +411,10 @@ class LadderWalker:
             refine_query=query,
         )
 
-        # Collect all text from successful extracts
+        # Public extract results expose content/error, without a success flag.
         all_text = " ".join(
-            r.get("content", "") for r in extracted.get("results", []) if r.get("success")
+            r["content"] for r in extracted.get("results", [])
+            if r.get("content") and not r.get("error")
         )
         # Also include search snippets
         all_text += " ".join(r.get("snippet", "") for r in results)
@@ -546,6 +549,7 @@ class FinanceService:
         if cached:
             return {"success": True, "markdown": cached, "cached": True}
 
+        ttl = CACHE_TTL["consensus"]
         required = ["pt_mean", "analyst_count"]
         currency = "₹" if market == "IN" else "$"
         try:
@@ -569,12 +573,13 @@ class FinanceService:
                 fields, missing,
             )
         except LadderExhausted as e:
+            ttl = NEGATIVE_CACHE_TTL
             md = self._renderer.render_exhausted(
                 "finance_consensus", symbol, market,
                 ["pt_mean", "pt_range", "analyst_count", "FY EPS est"], e.tried
             )
 
-        await self._set_cached(key, md, CACHE_TTL["consensus"])
+        await self._set_cached(key, md, ttl)
         return {"success": True, "markdown": md, "cached": False}
 
     # ---- insider -----------------------------------------------------------
@@ -585,6 +590,7 @@ class FinanceService:
         if cached:
             return {"success": True, "markdown": cached, "cached": True}
 
+        ttl = CACHE_TTL["insider"]
         required = ["transactions"]
         try:
             data, rung, conf = await self._walker.walk(
@@ -601,12 +607,13 @@ class FinanceService:
                 fields, missing,
             )
         except LadderExhausted as e:
+            ttl = NEGATIVE_CACHE_TTL
             md = self._renderer.render_exhausted(
                 "finance_insider", symbol, market,
                 ["transactions", "pledge %"], e.tried
             )
 
-        await self._set_cached(key, md, CACHE_TTL["insider"])
+        await self._set_cached(key, md, ttl)
         return {"success": True, "markdown": md, "cached": False}
 
     # ---- corp_actions ------------------------------------------------------
@@ -617,6 +624,7 @@ class FinanceService:
         if cached:
             return {"success": True, "markdown": cached, "cached": True}
 
+        ttl = CACHE_TTL["corp_actions"]
         required = ["actions"]
         try:
             data, rung, conf = await self._walker.walk(
@@ -631,12 +639,13 @@ class FinanceService:
                 fields, [],
             )
         except LadderExhausted as e:
+            ttl = NEGATIVE_CACHE_TTL
             md = self._renderer.render_exhausted(
                 "finance_corp_actions", symbol, market,
                 ["action type", "announce date", "size/ratio"], e.tried
             )
 
-        await self._set_cached(key, md, CACHE_TTL["corp_actions"])
+        await self._set_cached(key, md, ttl)
         return {"success": True, "markdown": md, "cached": False}
 
     # ---- macro -------------------------------------------------------------
@@ -647,6 +656,7 @@ class FinanceService:
         if cached:
             return {"success": True, "markdown": cached, "cached": True}
 
+        ttl = CACHE_TTL["macro"]
         required = ["yield_10y"]
         optional = ["cds_spread", "fx_usd_inr", "fx_implied_vol"]
         try:
@@ -677,12 +687,13 @@ class FinanceService:
                 fields, missing,
             )
         except LadderExhausted as e:
+            ttl = NEGATIVE_CACHE_TTL
             md = self._renderer.render_exhausted(
                 "finance_macro", country, country,
                 ["10Y yield", "CDS spread", "FX spot", "FX implied vol"], e.tried
             )
 
-        await self._set_cached(key, md, CACHE_TTL["macro"])
+        await self._set_cached(key, md, ttl)
         return {"success": True, "markdown": md, "cached": False}
 
     # ---- erp ---------------------------------------------------------------
@@ -699,7 +710,11 @@ class FinanceService:
             data, rung, conf = await self._walker.walk(
                 "erp", home, home, required_fields=required
             )
+            # Refresh insertion order so eviction drops the oldest saved result.
+            _ERP_STALE_CACHE.pop(stale_key, None)
             _ERP_STALE_CACHE[stale_key] = {"data": data, "rung": rung, "conf": conf}
+            while len(_ERP_STALE_CACHE) > ERP_STALE_CACHE_MAX_SIZE:
+                del _ERP_STALE_CACHE[next(iter(_ERP_STALE_CACHE))]
         except LadderExhausted as e:
             if stale_key in _ERP_STALE_CACHE:
                 cached_erp = _ERP_STALE_CACHE[stale_key]
@@ -712,6 +727,7 @@ class FinanceService:
                     "finance_erp", home, foreign,
                     ["ERP home", "ERP mature", "country default spread"], e.tried
                 )
+                await self._set_cached(key, md, NEGATIVE_CACHE_TTL)
                 return {"success": True, "markdown": md, "cached": False}
 
         fields = [
@@ -743,6 +759,7 @@ class FinanceService:
         if cached:
             return {"success": True, "markdown": cached, "cached": True}
 
+        ttl = CACHE_TTL["snapshot_us"]
         required = ["price"]
         try:
             data, rung, conf = await self._walker.walk(
@@ -775,15 +792,16 @@ class FinanceService:
             md = self._renderer.render(
                 "finance_snapshot_us", symbol, "US",
                 rung, data["_source"], data["_as_of"], conf,
-                fields, missing, degraded=True,
+                fields, missing, degraded=True,  # by design: US snapshot is a degraded book (docs/REFERENCE.md)
             )
         except LadderExhausted as e:
+            ttl = NEGATIVE_CACHE_TTL
             md = self._renderer.render_exhausted(
                 "finance_snapshot_us", symbol, "US",
                 ["price", "mktcap", "% off 52w", "P/E", "shares outstanding"], e.tried
             )
 
-        await self._set_cached(key, md, CACHE_TTL["snapshot_us"])
+        await self._set_cached(key, md, ttl)
         return {"success": True, "markdown": md, "cached": False}
 
     # ---- ladder probe (for health check) -----------------------------------

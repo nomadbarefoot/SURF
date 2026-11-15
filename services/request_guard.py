@@ -1,6 +1,6 @@
 """Request guard — pattern-based denylist for search queries and target URLs.
 
-Loaded from config/request_guard.yaml at first use.  The guard is intentionally
+Loaded from config/request_guard.yaml at module import.  The guard is intentionally
 conservative: it blocks clear-cut harmful acquisition or CSAM requests without
 tripping on security research, CVE analysis, or general infosec vocabulary.
 
@@ -11,10 +11,10 @@ without touching callers.
 from __future__ import annotations
 
 import logging
-import os
 import re
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import Any, List, Mapping, NamedTuple, Optional
+from urllib.parse import unquote, unquote_plus, urlencode, urlsplit, urlunsplit
 
 import yaml
 from fastapi import HTTPException, status
@@ -48,8 +48,7 @@ class RequestGuard:
 
     def _load(self, path: Path) -> None:
         if not path.exists():
-            logger.warning("request_guard.yaml not found at %s — guard disabled", path)
-            return
+            raise FileNotFoundError(f"Required request guard configuration not found: {path}")
         with path.open() as fh:
             cfg = yaml.safe_load(fh) or {}
         for cat in cfg.get("categories", []):
@@ -99,7 +98,7 @@ class RequestGuard:
 
     def check_url(self, url: str) -> None:
         """Raise HTTP 403 if *url* matches a denylist rule."""
-        reason = self._matches(url, "url")
+        reason = self._matches(_normalized_url(url), "url")
         if reason:
             logger.warning(
                 "request_guard blocked url reason=%r url=%r",
@@ -121,7 +120,40 @@ class RequestGuard:
 # Module-level singleton
 # ---------------------------------------------------------------------------
 
-_guard: Optional[RequestGuard] = None
+def _normalized_url(url: str) -> str:
+    """Build a matching view; never use this decoded URL for transport."""
+    parts = urlsplit(url)
+    netloc = parts.netloc
+    if parts.hostname:
+        userinfo, separator, authority = netloc.rpartition("@")
+        authority = authority if separator else netloc
+        authority = authority.lower()
+        netloc = f"{userinfo}@{authority}" if separator else authority
+    return urlunsplit((parts.scheme.lower(), netloc, unquote(parts.path),
+                       unquote_plus(parts.query), parts.fragment))
+
+
+def admit_request(
+    *,
+    url: Optional[str] = None,
+    params: Optional[Mapping[str, Any]] = None,
+    query: Optional[str] = None,
+    guard: Optional[RequestGuard] = None,
+) -> None:
+    """Apply the request guard before any controller starts external work."""
+    guard = guard if guard is not None else get_guard()
+    if query is not None:
+        guard.check_query(query)
+    if url is not None:
+        parts = urlsplit(url)
+        if params:
+            combined = "&".join(filter(None, (parts.query, urlencode(params, doseq=True))))
+            url = urlunsplit(parts._replace(query=combined))
+        guard.check_url(url)
+
+
+# Imported by controllers during app construction: missing rules prevent startup.
+_guard: Optional[RequestGuard] = RequestGuard()
 
 
 def get_guard(yaml_path: Optional[Path] = None) -> RequestGuard:

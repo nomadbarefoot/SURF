@@ -6,6 +6,7 @@ screenshot, and closes the session unless the caller asks to keep it alive.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Dict, Optional
 
@@ -111,6 +112,7 @@ class BrowseService:
 
         session_id: Optional[str] = None
         session = None
+        retained = False
         try:
             session_data = await session_service.create_session(
                 user_config=session_overrides,
@@ -131,11 +133,7 @@ class BrowseService:
             if readiness:
                 load_state = readiness.get("load_state")
                 if load_state:
-                    nav_wait = (
-                        load_state.value
-                        if hasattr(load_state, "value")
-                        else load_state
-                    )
+                    nav_wait = WaitUntil(load_state)
 
             nav_result = await browser_service.navigate_to_url(
                 session=session,
@@ -189,10 +187,7 @@ class BrowseService:
                     "warnings": nav_result.get("warnings", []) + profile.warnings,
                     "session_id": session_id if keep_session else None,
                 }
-                if not keep_session:
-                    await session_service.close_session(session_id)
-                    session_id = None
-                    session = None
+                retained = keep_session
                 logger.info(
                     "Browse document extracted",
                     url=safe_url_for_log(url),
@@ -268,10 +263,7 @@ class BrowseService:
                 "session_id": session_id if keep_session else None,
             }
 
-            if not keep_session:
-                await session_service.close_session(session_id)
-                session_id = None
-                session = None
+            retained = keep_session
 
             logger.info(
                 "Browse completed",
@@ -286,17 +278,17 @@ class BrowseService:
         except (ResourceLimitError, OutboundPolicyError):
             # Surface egress denials as themselves so the controller can map
             # them to 403 instead of a generic 500.
-            if session_id:
-                try:
-                    await session_service.close_session(session_id)
-                except Exception:
-                    pass
             raise
         except Exception as e:
             logger.error("Browse failed", url=safe_url_for_log(url), error=str(e))
-            if session_id:
+            raise BrowserOperationError("browse", str(e))
+        finally:
+            if session_id and not retained:
+                close_task = asyncio.create_task(session_service.close_session(session_id))
                 try:
-                    await session_service.close_session(session_id)
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    await close_task
+                    raise
                 except Exception:
                     pass
-            raise BrowserOperationError("browse", str(e))

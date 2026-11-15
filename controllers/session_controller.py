@@ -1,12 +1,13 @@
 """Session management controller for Surf Browser Service"""
 from typing import Dict, Any, List
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from pydantic import ValidationError as ModelValidationError
 import structlog
 
 from core.foundation import get_current_user, get_session_service, get_browser_service
-from core.foundation import SessionNotFoundError, ResourceLimitError, SessionBusyError, ProfileInUseError, SurfException
+from core.foundation import SessionNotFoundError, ResourceLimitError, SessionBusyError, ProfileInUseError, SurfException, ValidationError
 from models.schemas import SessionCreateRequest, SessionResponse, SessionTouchRequest, SessionReapRequest
-from services.session_service import SessionService
+from services.session_service import SessionService, validate_caller_session_config
 from services.browser_service import BrowserService
 
 logger = structlog.get_logger()
@@ -30,6 +31,7 @@ async def create_session(
             value = getattr(request, key, None)
             if value is not None:
                 user_config[key] = value
+        validate_caller_session_config(user_config)
 
         # Create session
         session_data = await session_service.create_session(
@@ -40,10 +42,14 @@ async def create_session(
         return SessionResponse(
             success=True,
             session_id=session_data.session_id,
-            config=session_data.config.dict(),
+            config=session_data.config.dict(exclude={"proxy"}),
             expires_at=session_data.context.expires_at
         )
         
+    except ValidationError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except ModelValidationError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid session config")
     except ResourceLimitError as e:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -228,7 +234,7 @@ async def get_session_info(
                 "last_activity": session.context.last_activity,
                 "url": session.context.url,
                 "title": session.context.title,
-                "config": session.config.dict(),
+                "config": session.config.dict(exclude={"proxy"}),
                 "stats": stats
             }
         }

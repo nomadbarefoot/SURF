@@ -5,7 +5,7 @@ import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Dict, Optional, Any, List
+from typing import Callable, Dict, Optional, Any, List
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,7 +21,8 @@ from core.foundation import (
     ConfigurationError,
     SessionBusyError,
     ProfileInUseError,
-    BrowserOperationError
+    BrowserOperationError,
+    ValidationError,
 )
 from models.schemas import (
     SessionData,
@@ -40,6 +41,19 @@ from services.observation_script import LISTENER_INIT_SCRIPT
 
 logger = structlog.get_logger()
 settings = get_settings()
+
+CALLER_SESSION_CONFIG_KEYS = frozenset({
+    "viewport", "user_agent", "headed", "silent", "stealth", "block_resources",
+    "block_mode", "content_mode", "profile_id", "persist_profile", "timeout",
+    "locale", "timezone_id",
+})
+
+
+def validate_caller_session_config(config: Dict[str, Any]) -> None:
+    """Restrict untrusted HTTP config; server profile overrides remain trusted."""
+    unknown = set(config) - CALLER_SESSION_CONFIG_KEYS
+    if unknown:
+        raise ValidationError("config", "Unsupported session config keys: " + ", ".join(sorted(unknown)))
 
 
 
@@ -84,7 +98,8 @@ class SessionService:
     
     def __init__(self):
         self.playwright = None
-        self.browser: Optional[Browser] = None
+        self.browsers: Dict[str, Browser] = {}
+        self.close_hooks: List[Callable[[str], None]] = []
         self.active_sessions: Dict[str, SessionData] = {}
         self.session_lock = asyncio.Lock()
         self.cleanup_task: Optional[asyncio.Task] = None
@@ -97,6 +112,18 @@ class SessionService:
         self.profile_leases: Dict[str, str] = {}
         self.ephemeral_profile_dirs: Dict[str, Path] = {}
     
+    @property
+    def browser(self) -> Optional[Browser]:
+        """Compatibility accessor for the shared Chromium browser."""
+        return self.browsers.get("chromium")
+
+    @browser.setter
+    def browser(self, browser: Optional[Browser]) -> None:
+        if browser is None:
+            self.browsers.pop("chromium", None)
+        else:
+            self.browsers["chromium"] = browser
+
     async def initialize(self) -> None:
         """Initialize the lightweight session manager.
 
@@ -118,7 +145,7 @@ class SessionService:
 
         try:
             self.playwright = await async_playwright().start()
-            self.browser = None
+            self.browsers.clear()
             if settings.adblock_enabled:
                 from services.adblock_service import AdblockService
                 self.adblock_service = AdblockService()
@@ -128,7 +155,7 @@ class SessionService:
             logger.info("Browser runtime initialized")
         except Exception as e:
             self.playwright = None
-            self.browser = None
+            self.browsers.clear()
             self.adblock_service = None
             logger.error("Failed to initialize browser runtime", error=str(e))
             raise ConfigurationError("browser_initialization", str(e))
@@ -167,6 +194,8 @@ class SessionService:
         async with self.session_lock:
             session_id = f"sess_{uuid.uuid4().hex[:8]}"
 
+            context = None
+            registered = False
             try:
                 # Build session configuration
                 config = self._build_session_config(user_config)
@@ -232,9 +261,10 @@ class SessionService:
                 
                 session_data.context_obj = context
 
-                # Every browser request crosses the egress policy, even when ad/resource
-                # blocking is disabled. This covers redirects and page subresources.
+                # Initial HTTP requests and subresources cross the policy here.
+                # Automatic redirect hops bypass this handler, even after fulfill.
                 await context.route("**/*", lambda route: self._handle_route(route, session_data))
+                await context.route_web_socket("**/*", self._handle_web_socket)
 
                 # Instrument History API so SPA route changes are observable.
                 await context.add_init_script(self._route_tracking_script())
@@ -251,6 +281,7 @@ class SessionService:
                 session_data.pages = {initial_page_id: page}
                 session_data.page_locks = {initial_page_id: asyncio.Lock()}
                 session_data.active_page_id = initial_page_id
+                session_data.metadata["next_page_number"] = 1
                 self._wire_element_registry(session_id, initial_page_id, page)
 
                 stealth_strategy = self._enum_value(config.stealth_strategy)
@@ -263,12 +294,13 @@ class SessionService:
                 if config.persist_profile:
                     self.profile_leases[profile_id] = session_id
                 self.active_sessions[session_id] = session_data
+                registered = True
                 
                 logger.info(
                     "Session created",
                     session_id=session_id,
                     user_id=user_id,
-                    config=config.dict()
+                    config=config.dict(exclude={"proxy"})
                 )
                 
                 return session_data
@@ -276,7 +308,37 @@ class SessionService:
             except Exception as e:
                 logger.error("Failed to create session", session_id=session_id, error=str(e))
                 raise
-    
+            finally:
+                if not registered:
+                    element_registry.evict_session(session_id)
+                    self.operation_locks.pop(session_id, None)
+                    self.profile_leases = {
+                        key: owner for key, owner in self.profile_leases.items()
+                        if owner != session_id
+                    }
+                    try:
+                        if context is not None:
+                            await self._finish_context_close(context)
+                    finally:
+                        self._cleanup_ephemeral_profile(session_id)
+
+    @staticmethod
+    async def _finish_context_close(context: BrowserContext) -> None:
+        """Finish releasing a context even if its owner is cancelled."""
+        close_task = asyncio.create_task(context.close())
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            await close_task
+            raise
+        except Exception as exc:
+            logger.debug("Context close failed", error=str(exc))
+
+    def register_close_hook(self, callback: Callable[[str], None]) -> None:
+        """Register synchronous, idempotent cleanup for all session close paths."""
+        if callback not in self.close_hooks:
+            self.close_hooks.append(callback)
+
     async def close_session(self, session_id: str, force: bool = False) -> None:
         """Close specific session and cleanup resources"""
         async with self.session_lock:
@@ -284,50 +346,45 @@ class SessionService:
     
     async def _close_session_internal(self, session_id: str, reason: str = "closed", force: bool = False) -> None:
         """Internal method to close session without lock"""
-        if session_id not in self.active_sessions:
-            raise SessionNotFoundError(session_id)
-        
-        session = self.active_sessions[session_id]
+        session = self.active_sessions.get(session_id)
+        if session is None:
+            return
         if session.metadata.get("busy_operations", 0) > 0 and not force:
             raise SessionBusyError(session_id, "close")
         session.context.close_reason = reason
-        
+
+        # Retire all discoverable state before yielding to browser teardown.
+        self.active_sessions.pop(session_id, None)
+        element_registry.evict_session(session_id)
+        self.operation_locks.pop(session_id, None)
+        self._release_profile_lease(session)
+        for callback in tuple(self.close_hooks):
+            try:
+                callback(session_id)
+            except Exception as exc:
+                logger.warning("Session close hook failed", session_id=session_id, error=str(exc))
+        if not self.active_sessions:
+            self.browser_last_used_at = time.time()
         try:
-            if getattr(session, "context_obj", None):
-                await session.context_obj.close()
-            elif self.browser:
-                context_id = session.context.context_id
-                for context in self.browser.contexts:
-                    if str(id(context)) == context_id:
-                        await context.close()
-                        break
-            
-            # Remove from active sessions
-            del self.active_sessions[session_id]
-            element_registry.evict_session(session_id)
-            self.operation_locks.pop(session_id, None)
-            self._release_profile_lease(session)
+            context = getattr(session, "context_obj", None)
+            if context is None:
+                context = next((
+                    context for browser in self.browsers.values() for context in browser.contexts
+                    if str(id(context)) == session.context.context_id
+                ), None)
+            if context is not None:
+                await self._finish_context_close(context)
+        finally:
             self._cleanup_ephemeral_profile(session_id)
-            if not self.active_sessions:
-                self.browser_last_used_at = time.time()
-            
-            logger.info("Session closed", session_id=session_id, reason=reason)
-            
-        except Exception as e:
-            logger.error("Error closing session", session_id=session_id, error=str(e))
-            # Still remove from active sessions even if close fails
-            if session_id in self.active_sessions:
-                del self.active_sessions[session_id]
-            element_registry.evict_session(session_id)
-            self.operation_locks.pop(session_id, None)
-            self._release_profile_lease(session)
-            self._cleanup_ephemeral_profile(session_id)
-            if not self.active_sessions:
-                self.browser_last_used_at = time.time()
-    
+        logger.info("Session closed", session_id=session_id, reason=reason)
+
     async def get_session(self, session_id: str, touch: bool = True) -> SessionData:
-        """Get session by ID with activity tracking and validation"""
-        
+        """Get session by ID with activity tracking and validation."""
+        async with self.session_lock:
+            return await self._get_session_locked(session_id, touch)
+
+    async def _get_session_locked(self, session_id: str, touch: bool = True) -> SessionData:
+        """Lookup for callers already holding session_lock."""
         if session_id not in self.active_sessions:
             raise SessionNotFoundError(session_id)
         
@@ -465,13 +522,15 @@ class SessionService:
     async def create_page(self, session_id: str) -> Dict[str, Any]:
         """Create a new page in the session and return its opaque id."""
         async with self.session_lock:
-            session = await self.get_session(session_id, touch=True)
+            session = await self._get_session_locked(session_id, touch=True)
             max_pages = settings.max_pages_per_session
             current = len(session.pages or {})
             if current >= max_pages:
                 raise ResourceLimitError("pages_per_session", max_pages, current)
 
-            page_id = f"page_{len(session.pages or {})}"
+            number = session.metadata.get("next_page_number", 1)
+            session.metadata["next_page_number"] = number + 1
+            page_id = f"page_{number}"
             page = await session.context_obj.new_page()
             if session.pages is None:
                 session.pages = {}
@@ -507,7 +566,7 @@ class SessionService:
     async def switch_page(self, session_id: str, page_id: str) -> Dict[str, Any]:
         """Switch the session's active page."""
         async with self.session_lock:
-            session = await self.get_session(session_id, touch=True)
+            session = await self._get_session_locked(session_id, touch=True)
             pages = session.pages or {}
             if page_id not in pages:
                 raise SessionNotFoundError(page_id)
@@ -524,7 +583,7 @@ class SessionService:
     async def close_page(self, session_id: str, page_id: str) -> Dict[str, Any]:
         """Close a page in the session. Cannot close the only remaining page."""
         async with self.session_lock:
-            session = await self.get_session(session_id, touch=True)
+            session = await self._get_session_locked(session_id, touch=True)
             pages = session.pages or {}
             if page_id not in pages:
                 raise SessionNotFoundError(page_id)
@@ -548,7 +607,10 @@ class SessionService:
             return {"closed_page_id": page_id, "active_page_id": session.active_page_id}
 
     def _build_session_config(self, user_config: Optional[Dict[str, Any]]) -> SessionConfig:
-        """Build session configuration with smart defaults"""
+        """Build config from trusted service overrides (including profile proxies).
+
+        HTTP callers must first pass validate_caller_session_config.
+        """
         
         default_config = {
             "mode": SessionMode.BROWSER,
@@ -648,8 +710,8 @@ class SessionService:
                 ),
             )
 
-        if self.browser is None:
-            self.browser = await self._launch_with_install(
+        if browser_type not in self.browsers:
+            self.browsers[browser_type] = await self._launch_with_install(
                 browser_type,
                 lambda: browser_api.launch(
                     headless=not config.headed,
@@ -668,7 +730,7 @@ class SessionService:
             new_context_options["user_agent"] = config.user_agent
         if config.proxy:
             new_context_options["proxy"] = config.proxy
-        return await self.browser.new_context(**new_context_options)
+        return await self.browsers[browser_type].new_context(**new_context_options)
 
     def start_navigation_snapshot(self, session: SessionData) -> Dict[str, Any]:
         """Capture blocker counters before a page load."""
@@ -778,6 +840,15 @@ class SessionService:
         """Return enum value or string value for Pydantic v1/v2 compatibility."""
         return value.value if hasattr(value, "value") else str(value)
     
+    async def _handle_web_socket(self, route) -> None:
+        """Validate WebSocket destinations before opening an upstream connection."""
+        try:
+            await get_outbound_policy().validate(route.url, allowed_schemes=("ws", "wss"))
+        except OutboundPolicyError:
+            await route.close(code=1008, reason="Outbound target blocked")
+            return
+        route.connect_to_server()
+
     async def _handle_route(self, route, session: SessionData) -> None:
         """Handle resource and adblock routing for a session."""
         request = route.request
@@ -991,9 +1062,9 @@ class SessionService:
 
     async def _shutdown_browser_runtime(self, reason: str) -> None:
         """Close shared browser resources and stop the Playwright driver."""
-        if self.browser:
+        for browser in self.browsers.values():
             try:
-                await self.browser.close()
+                await browser.close()
             except Exception as e:
                 logger.debug("Browser already closed during runtime shutdown", error=str(e))
         if self.playwright:
@@ -1001,7 +1072,7 @@ class SessionService:
                 await self.playwright.stop()
             except Exception as e:
                 logger.debug("Playwright already stopped during runtime shutdown", error=str(e))
-        self.browser = None
+        self.browsers.clear()
         self.playwright = None
         self.adblock_service = None
         self.browser_started_at = None

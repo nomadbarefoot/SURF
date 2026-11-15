@@ -16,6 +16,7 @@ import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import structlog
@@ -411,8 +412,15 @@ class SearchService:
                 ),
             )
 
-        headed_results = await asyncio.gather(*[_headed(url) for url in retry_urls])
-        for url, headed_result in headed_results:
+        headed_results = await asyncio.gather(
+            *[_headed(url) for url in retry_urls], return_exceptions=True
+        )
+        for requested_url, outcome in zip(retry_urls, headed_results):
+            if isinstance(outcome, BaseException):
+                logger.warning("headed_extract_failed", url=safe_url_for_log(requested_url),
+                               error_type=type(outcome).__name__)
+                continue
+            url, headed_result = outcome
             by_url[url] = {**headed_result, "url": url}
 
         cleaned = []
@@ -795,7 +803,19 @@ class SearchService:
     def _dedup(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         seen: Dict[str, Dict[str, Any]] = {}
         for r in results:
-            url = str(r.get("url", "")).lower().strip()
+            url = str(r.get("url", "")).strip()
+            try:
+                parsed = urlsplit(url)
+                authority = parsed.netloc
+                if parsed.hostname:
+                    prefix, separator, host_port = authority.rpartition("@")
+                    host_length = len(parsed.hostname) + (2 if host_port.startswith("[") else 0)
+                    host_port = host_port[:host_length].lower() + host_port[host_length:]
+                    authority = (prefix + separator if separator else "") + host_port
+                url = urlunsplit((parsed.scheme.lower(), authority, parsed.path,
+                                  parsed.query, parsed.fragment))
+            except ValueError:
+                pass
             if url and url not in seen:
                 seen[url] = r
         return list(seen.values())

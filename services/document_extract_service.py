@@ -354,12 +354,39 @@ class DocumentExtractService:
             )
         try:
             wb = load_workbook(BytesIO(content), data_only=True, read_only=True)
-            rows = []
-            for sheet in wb.worksheets:
-                for row in sheet.iter_rows(values_only=True):
-                    rows.append(" | ".join(str(cell) if cell is not None else "" for cell in row))
-            text = "\n".join(rows)
-            return self._ok(text, content_type, "xlsx")
+            parts = []
+            remaining = self.max_text_length
+            truncated = False
+            first_row = True
+            try:
+                for sheet in wb.worksheets:
+                    # Bound sparse dimensions before allocating row tuples.
+                    limit = self.max_text_length + 1
+                    row_limit = min(sheet.max_row or limit, limit)
+                    col_limit = min(sheet.max_column or limit, limit)
+                    for row in sheet.iter_rows(max_row=row_limit, max_col=col_limit,
+                                               values_only=True):
+                        for index, cell in enumerate(row):
+                            prefix = ("" if first_row else "\n") if index == 0 else " | "
+                            first_row = False
+                            piece = prefix + (str(cell) if cell is not None else "")
+                            parts.append(piece[:remaining])
+                            if len(piece) > remaining:
+                                truncated = True
+                                remaining = 0
+                                break
+                            remaining -= len(piece)
+                        if truncated:
+                            break
+                    if truncated:
+                        break
+                    if (sheet.max_row or 0) > row_limit or (sheet.max_column or 0) > col_limit:
+                        truncated = True
+                        break
+            finally:
+                wb.close()
+            return ExtractResult(True, "".join(parts), content_type, "xlsx",
+                                 truncated=truncated)
         except Exception as e:
             return ExtractResult(False, "", content_type, "xlsx", str(e))
 

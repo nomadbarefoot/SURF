@@ -1,5 +1,6 @@
 """One-off HTTP fetch service for Surf Browser Service."""
 import asyncio
+import ipaddress
 import time
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit, parse_qsl
@@ -8,7 +9,7 @@ import structlog
 
 from core.foundation import BrowserOperationError, ResourceLimitError
 from models.schemas import FetchBackend
-from services.outbound_policy import OutboundPolicyError, get_outbound_policy
+from services.outbound_policy import OutboundPolicyError, ValidatedTarget, get_outbound_policy
 from utils.url_security import safe_url_for_log
 
 logger = structlog.get_logger()
@@ -96,7 +97,7 @@ class FetchService:
         current_json = json_body
 
         for redirect_count in range(settings.outbound_max_redirects + 1):
-            await policy.validate(current_url)
+            target = await policy.validate(current_url)
             request_cookies = cookies
             if browser_context is not None and selected_backend != FetchBackend.BROWSER.value:
                 # Ask Playwright for cookies applicable to this exact URL so
@@ -114,6 +115,7 @@ class FetchService:
                 request_cookies,
                 impersonate,
                 browser_context,
+                target,
             )
             location = self._header(result.get("headers", {}), "location")
             status = int(result.get("status") or 0)
@@ -152,6 +154,7 @@ class FetchService:
         cookies: Optional[List[Dict[str, Any]]],
         impersonate: Optional[str],
         browser_context: Optional[Any],
+        target: ValidatedTarget,
     ) -> Dict[str, Any]:
         if selected_backend == FetchBackend.BROWSER.value:
             return await self._request_browser_context(
@@ -159,14 +162,14 @@ class FetchService:
             )
         if selected_backend == FetchBackend.CURL_CFFI.value:
             return await self._request_curl_cffi(
-                method, url, headers, params, body, json_body, timeout, cookies, impersonate
+                method, url, headers, params, body, json_body, timeout, cookies, impersonate, target
             )
         if selected_backend == FetchBackend.CLOUDSCRAPER.value:
             return await self._request_cloudscraper(
                 method, url, headers, params, body, json_body, timeout, cookies
             )
         return await self._request_httpx(
-            method, url, headers, params, body, json_body, timeout, cookies
+            method, url, headers, params, body, json_body, timeout, cookies, target
         )
 
     def _select_backend(self, backend: str) -> str:
@@ -205,9 +208,15 @@ class FetchService:
             timeout=timeout,
             max_redirects=0,
         )
-        self._enforce_content_length(response.headers)
-        content = await response.body()
-        return self._format_response(response.status, response.url, response.headers, content)
+        try:
+            self._enforce_content_length(response.headers)
+            # APIResponse has no streaming-body or peer-address API. Playwright
+            # buffers the response internally; absent/false Content-Length cannot
+            # be bounded before body() returns. Prefer a pinned backend for egress.
+            content = await response.body()
+            return self._format_response(response.status, response.url, response.headers, content)
+        finally:
+            await response.dispose()
 
     async def _request_httpx(
         self,
@@ -218,11 +227,29 @@ class FetchService:
         body: Optional[Any],
         json_body: Optional[Any],
         timeout: int,
-        cookies: Optional[List[Dict[str, Any]]]
+        cookies: Optional[List[Dict[str, Any]]],
+        target: ValidatedTarget,
     ) -> Dict[str, Any]:
         import httpx
 
-        async with httpx.AsyncClient(follow_redirects=False, timeout=timeout / 1000) as client:
+        class PinnedTransport(httpx.AsyncHTTPTransport):
+            async def handle_async_request(self, request):
+                # Keep the logical URL on the client's request for cookies and
+                # response URLs, while the wire request connects to a literal IP.
+                wire_request = httpx.Request(
+                    request.method,
+                    request.url.copy_with(host=target.addresses[0]),
+                    headers=request.headers,
+                    stream=request.stream,
+                    extensions={**request.extensions, "sni_hostname": target.host},
+                )
+                wire_request.headers["Host"] = request.url.netloc.decode("ascii")
+                return await super().handle_async_request(wire_request)
+
+        async with httpx.AsyncClient(
+            transport=PinnedTransport(verify=True, trust_env=False),
+            trust_env=False, follow_redirects=False, timeout=timeout / 1000,
+        ) as client:
             async with client.stream(
                 method.upper(),
                 url,
@@ -253,30 +280,70 @@ class FetchService:
         json_body: Optional[Any],
         timeout: int,
         cookies: Optional[List[Dict[str, Any]]],
-        impersonate: Optional[str]
+        impersonate: Optional[str],
+        target: ValidatedTarget,
     ) -> Dict[str, Any]:
         try:
+            from curl_cffi import CurlOpt
+            from curl_cffi.curl import CURL_WRITEFUNC_ERROR
             from curl_cffi.requests import AsyncSession
         except ImportError as e:
             raise BrowserOperationError("fetch", "curl_cffi backend requested but curl_cffi is not installed") from e
 
         content = bytearray()
 
-        def collect(chunk: bytes) -> None:
-            self._extend_limited(content, chunk)
+        limit_error = None
 
-        async with AsyncSession(impersonate=impersonate or "chrome", timeout=timeout / 1000) as session:
-            response = await session.request(
-                method.upper(),
-                url,
-                headers=headers,
-                params=params,
-                data=body,
-                json=json_body,
-                cookies=self._cookie_dict(cookies),
-                allow_redirects=False,
-                content_callback=collect,
-            )
+        def collect(chunk: bytes) -> int:
+            nonlocal limit_error
+            try:
+                self._extend_limited(content, chunk)
+            except ResourceLimitError as exc:
+                # Exceptions must not cross the CFFI callback boundary. Abort
+                # libcurl explicitly, then raise the original limit error below.
+                limit_error = exc
+                return CURL_WRITEFUNC_ERROR
+            return len(chunk)
+
+        # Match libcurl's actual DNS key, including IDNA and trailing-dot
+        # normalization, so a URL spelling cannot bypass the RESOLVE entry.
+        dns_host = target.host.encode("idna").decode("ascii")
+        authority = f"[{dns_host}]" if ":" in dns_host else dns_host
+        parts = urlsplit(url)
+        if parts.port is not None:
+            authority = f"{authority}:{parts.port}"
+        pinned_url = urlunsplit(parts._replace(netloc=authority))
+        address = target.addresses[0]
+        if ":" in address:
+            address = f"[{address}]"
+        # RESOLVE preserves the URL hostname for Host, SNI and certificate checks.
+        # Disable environment proxies: a proxy would resolve the target itself.
+        async with AsyncSession(
+            impersonate=impersonate or "chrome", timeout=timeout / 1000,
+            verify=True, trust_env=False,
+            curl_options={
+                CurlOpt.RESOLVE: [f"{dns_host}:{target.port}:{address}"],
+                CurlOpt.PROXY: "",
+            },
+        ) as session:
+            try:
+                response = await session.request(
+                    method.upper(),
+                    pinned_url,
+                    headers=headers,
+                    params=params,
+                    data=body,
+                    json=json_body,
+                    cookies=self._cookie_dict(cookies),
+                    allow_redirects=False,
+                    content_callback=collect,
+                )
+            except Exception:
+                if limit_error is not None:
+                    raise limit_error
+                raise
+            if limit_error is not None:
+                raise limit_error
             self._enforce_content_length(response.headers)
             return self._format_response(response.status_code, response.url, response.headers, bytes(content))
 
@@ -298,6 +365,7 @@ class FetchService:
 
         def run_request():
             scraper = cloudscraper.create_scraper()
+            scraper.trust_env = False
             response = scraper.request(
                 method.upper(),
                 url,
@@ -310,14 +378,44 @@ class FetchService:
                 allow_redirects=False,
                 stream=True,
             )
-            self._enforce_content_length(response.headers)
-            content = bytearray()
-            for chunk in response.iter_content(chunk_size=65536):
-                if chunk:
-                    self._extend_limited(content, chunk)
-            return self._format_response(response.status_code, response.url, response.headers, bytes(content))
+            try:
+                # requests/urllib3 do not expose a stable pinned-resolver API.
+                # Check the connected socket where available, before consuming
+                # the body. This cannot prevent the initial request reaching a
+                # rebound destination, and some adapters expose no socket.
+                connection = getattr(response.raw, "_connection", None)
+                sock = getattr(connection, "sock", None)
+                if sock is not None:
+                    self._check_peer_address(url, sock.getpeername()[0])
+                self._enforce_content_length(response.headers)
+                content = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    if chunk:
+                        self._extend_limited(content, chunk)
+                return self._format_response(response.status_code, response.url, response.headers, bytes(content))
+            finally:
+                response.close()
+                scraper.close()
 
         return await asyncio.to_thread(run_request)
+
+    @staticmethod
+    def _check_peer_address(url: str, address: str) -> None:
+        from config import get_settings
+
+        settings = get_settings()
+        policy = get_outbound_policy()
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        if settings.outbound_allow_private_networks or policy._host_allowed(
+            host, settings.outbound_allowed_hosts
+        ):
+            return
+        try:
+            public = policy._is_public(str(ipaddress.ip_address(address)))
+        except ValueError:
+            public = False
+        if not public:
+            raise OutboundPolicyError("Outbound connection reached a non-public peer address")
 
     def _format_response(self, status: int, url: str, headers: Any, content: Any) -> Dict[str, Any]:
         from config import get_settings

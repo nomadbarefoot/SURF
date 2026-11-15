@@ -181,14 +181,16 @@ class YoutubeTranscriptService:
         body = render_transcript_body(document.segments)
         markdown = render_transcript_markdown(document)
         language_code = _safe_slug(str(document.track["language_code"]))
-        artifact = await self.download_service.save_bytes(
+        download = await self.download_service.save_bytes(
             markdown.encode("utf-8"),
             filename=f"{video_id}-{language_code}-transcript.md",
             source_url=canonical_url,
             content_type="text/markdown; charset=utf-8",
         )
-        artifact["content_url"] = (
-            f"/downloads/{artifact['download_id']}/content"
+        artifact = self.download_service.register_artifact(
+            str(self.download_service.path_for(download["download_id"])),
+            content_type="text/markdown; charset=utf-8",
+            filename=f"{video_id}-{language_code}-transcript.md",
         )
 
         truncated = len(body) > max_text_length

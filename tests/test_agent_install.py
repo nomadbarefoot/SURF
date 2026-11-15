@@ -170,3 +170,100 @@ def test_claude_code_cli_argument_order(monkeypatch, spec):
     assert args[:5] == ["mcp", "add", "-s", "user", "surf"]
     assert args[5:7] == ["-e", "K=v"]
     assert args[7] == "--" and args[8:] == spec.argv
+
+
+def test_force_failed_json_add_preserves_original(home, spec, monkeypatch):
+    client = ai.Cursor()
+    client.add(spec)
+    original = client.path().read_text()
+    monkeypatch.setattr(client, "add", lambda spec: (_ for _ in ()).throw(RuntimeError("failed add")))
+    [result] = ai.install(spec, [client], explicit=True, force=True)
+    assert result.status == "failed"
+    assert client.path().read_text() == original
+
+
+@pytest.mark.parametrize("client_class", [ai.ClaudeCode, ai.Codex])
+def test_force_failed_cli_add_restores_snapshot(home, spec, monkeypatch, client_class):
+    client = client_class()
+    path = client.path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = ('[mcp_servers.surf]\ncommand = "old"\n' if client_class is ai.Codex
+                else '{"mcpServers": {"surf": {"command": "old"}}}\n')
+    path.write_text(original)
+    monkeypatch.setattr(ai.shutil, "which", lambda name: "/fake/cli")
+    def remove(spec):
+        path.write_text("")
+        return True
+    monkeypatch.setattr(client, "remove", remove)
+    monkeypatch.setattr(client, "add", lambda spec: (_ for _ in ()).throw(RuntimeError("failed add")))
+    [result] = ai.install(spec, [client], explicit=True, force=True)
+    assert result.status == "failed"
+    assert path.read_text() == original
+
+
+@pytest.mark.parametrize("name", ["surf.web", 'surf."quoted"', "surf"])
+def test_codex_name_round_trip_and_force(home, name):
+    spec = ai.ServerSpec(name, "old", [], {"DOTTED.KEY": "v"})
+    assert _run(spec, "codex")["Codex CLI"].status == "installed"
+    assert _run(spec, "codex")["Codex CLI"].status == "exists"
+    spec.command = "new"
+    assert _run(spec, "codex", force=True)["Codex CLI"].status == "installed"
+    data = tomllib.loads(ai.Codex().path().read_text())
+    assert data["mcp_servers"][name] == {"command": "new", "args": [], "env": spec.env}
+
+
+def test_hermes_force_and_remove(home, spec):
+    client = ai.Hermes()
+    client.path().parent.mkdir()
+    client.path().write_text('# keep\nmodel: m\nmcp_servers:\n  surf:\n    command: old\n  other:\n    command: other\nnext: 1\n')
+    assert _run(spec, "hermes", force=True)["Hermes Agent"].status == "installed"
+    data = yaml.safe_load(client.path().read_text())
+    assert data["mcp_servers"]["surf"]["command"] == spec.command
+    assert data["mcp_servers"]["other"]["command"] == "other"
+    assert client.remove(spec)
+    assert "surf" not in yaml.safe_load(client.path().read_text())["mcp_servers"]
+    assert "# keep" in client.path().read_text()
+
+
+def test_hermes_complex_removal_is_manual(home, spec):
+    client = ai.Hermes()
+    client.path().parent.mkdir()
+    original = 'mcp_servers: {surf: {command: old}}\n'
+    client.path().write_text(original)
+    with pytest.raises(ai.UnsafeConfig):
+        client.remove(spec)
+    assert client.path().read_text() == original
+
+
+def test_manual_uninstall_exit_code(home):
+    from types import SimpleNamespace
+    client = ai.Codex()
+    client.path().parent.mkdir()
+    client.path().write_text('[mcp_servers.surf]\ncommand = "old"\n')
+    args = SimpleNamespace(env=[], name="surf", client="codex", dry_run=False)
+    assert ai.run(args, remove=True) == 1
+
+
+@pytest.mark.parametrize("client_class", [ai.Cursor, ai.Hermes, ai.Codex])
+def test_file_force_is_one_atomic_write(home, spec, monkeypatch, client_class):
+    client = client_class()
+    client.add(spec)
+    writes = []
+    write = ai._atomic_write
+    def record(path, text):
+        writes.append(path)
+        write(path, text)
+    monkeypatch.setattr(ai, "_atomic_write", record)
+    [result] = ai.install(spec, [client], explicit=True, force=True)
+    assert result.status == "installed"
+    assert writes == [client.path()]
+
+
+def test_codex_rejects_invalid_result_without_writing(home, spec):
+    client = ai.Codex()
+    client.path().parent.mkdir()
+    original = 'model = "unterminated\n'
+    client.path().write_text(original)
+    with pytest.raises(ai.UnsafeConfig):
+        client.add(spec)
+    assert client.path().read_text() == original

@@ -71,7 +71,7 @@ class DownloadService:
         resolved = Path(path).resolve()
         if not resolved.is_file():
             raise ValidationError("path", "Artifact file not found")
-        if not self._inside_screenshot_root(resolved) and not is_allowed_export_path(resolved):
+        if not (self._inside_root(resolved) or self._inside_screenshot_root(resolved) or is_allowed_export_path(resolved)):
             raise ValidationError("path", "Artifact path is outside configured artifact roots")
         artifact_id = f"art_{uuid.uuid4().hex}"
         record = {
@@ -106,7 +106,7 @@ class DownloadService:
         record = self._record(download_id)
         path = Path(record["path"]).resolve()
         if record.get("artifact"):
-            if not self._inside_screenshot_root(path) and not is_allowed_export_path(path):
+            if not (self._inside_root(path) or self._inside_screenshot_root(path) or is_allowed_export_path(path)):
                 raise ValidationError("artifact_id", "Artifact path is outside configured artifact roots")
         elif record.get("external"):
             if not is_allowed_export_path(path):

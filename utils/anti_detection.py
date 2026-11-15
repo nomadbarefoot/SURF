@@ -5,6 +5,7 @@ Implements proxy rotation, user agent pools, human mimicry, and fingerprint mask
 
 import random
 import time
+import json
 import asyncio
 import math
 from typing import List, Dict, Any, Optional, Tuple
@@ -320,9 +321,9 @@ class HumanMimicry:
     async def element_specific_timing(page: Page, selector: str, action: str) -> None:
         """Element-specific timing based on type for more human-like behavior"""
         try:
-            element_type = await page.evaluate(f"""
-                () => {{
-                    const el = document.querySelector('{selector}');
+            element_type = await page.evaluate("""
+                selector => {
+                    const el = document.querySelector(selector);
                     if (!el) return 'unknown';
                     
                     const tag = el.tagName.toLowerCase();
@@ -338,8 +339,8 @@ class HumanMimicry:
                     if (tag === 'img' || tag === 'video') return 'media';
                     
                     return tag;
-                }}
-            """)
+                }
+            """, selector)
             
             # Element-specific timing (in seconds)
             timing_config = {
@@ -462,7 +463,7 @@ class FingerprintMasker:
             });
             
             Object.defineProperty(navigator, 'platform', {
-                get: () => '""" + device_info.get("platform", "Win32") + """',
+                get: () => __SURF_PLATFORM__,
             });
             
             // Override screen properties
@@ -503,7 +504,7 @@ class FingerprintMasker:
                 }
                 return getContext.call(this, type);
             };
-        """)
+        """.replace("__SURF_PLATFORM__", json.dumps(device_info.get("platform", "Win32"))))
     
     @staticmethod
     async def set_realistic_headers(page: Page, user_agent: str):
@@ -576,12 +577,12 @@ class SmartWaiter:
             await page.wait_for_selector(selector, timeout=timeout)
             
             # Additional wait for content to be populated
-            await page.wait_for_function(f"""
-                () => {{
-                    const element = document.querySelector('{selector}');
+            await page.wait_for_function("""
+                selector => {
+                    const element = document.querySelector(selector);
                     return element && element.textContent.trim().length > 10;
-                }}
-            """, timeout=5000)
+                }
+            """, arg=selector, timeout=5000)
             
             return True
         except Exception as e:

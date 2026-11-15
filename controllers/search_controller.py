@@ -7,7 +7,7 @@ import structlog
 
 from core.foundation import get_current_user, get_request_guard, get_search_service
 from models.schemas import SearchRequest, SearchExtractRequest
-from services.request_guard import RequestGuard
+from services.request_guard import RequestGuard, admit_request
 from services.search_service import SearchService
 
 logger = structlog.get_logger()
@@ -21,7 +21,7 @@ async def search_query(
     guard: RequestGuard = Depends(get_request_guard),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    guard.check_query(request.query)
+    admit_request(query=request.query, guard=guard)
     try:
         return await search_service.search(
             query=request.query,
@@ -56,7 +56,8 @@ async def search_extract(
     guard: RequestGuard = Depends(get_request_guard),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    guard.check_urls([str(u) for u in request.urls])
+    for url in request.urls:
+        admit_request(url=str(url), guard=guard)
     try:
         return await search_service.deep_extract(
             urls=[str(url) for url in request.urls],
