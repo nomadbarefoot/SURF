@@ -12,7 +12,7 @@ pydantic-settings==2.16.3
 # Browser Automation (Required)
 # ==============================================================================
 playwright==1.61.0
-httpx==0.28.1
+httpx==0.29.0
 curl_cffi==0.17.0
 adblock==0.6.0
 mcp==1.27.2
