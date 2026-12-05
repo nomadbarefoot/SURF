@@ -101,3 +101,60 @@ async def test_installed_chromium_private_websocket_never_connects(public_only):
             assert received == []
         finally:
             await browser.close()
+
+
+async def test_browser_policy_proxy_enforces_destination_before_connect(public_only, monkeypatch):
+    from playwright.async_api import Error
+    from models.schemas import SessionConfig
+
+    service = SessionService()
+    async with local_http_server() as (base, received), async_playwright() as playwright:
+        service.playwright = playwright
+        try:
+            context = await service._create_browser_context(SessionConfig(headed=False, persist_profile=False), "egress-test")
+            page = await context.new_page()
+            # A fulfilled redirect exercises the transport beneath Playwright routing.
+            await page.route("https://source.example/", lambda route: route.fulfill(
+                status=302, headers={"location": base + "/blocked"}
+            ))
+            with pytest.raises(Error):
+                await page.goto("https://source.example/")
+            assert received == []
+            monkeypatch.setattr(get_settings(), "outbound_allowed_hosts", ["127.0.0.1"])
+            page = await context.new_page()
+            response = await page.goto(base + "/allowed")
+            assert response.status == 200
+            assert "/allowed" in received
+        finally:
+            await service._shutdown_browser_runtime("test")
+
+
+async def test_trusted_http_proxy_receives_only_pinned_destination(public_only, monkeypatch):
+    from services.browser_egress import BrowserEgress
+    from services.outbound_policy import get_outbound_policy
+
+    received = []
+    async def accept(reader, writer):
+        received.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    async with server:
+        relay = BrowserEgress({"server": f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"})
+        try:
+            local = await relay.proxy()
+            from python_socks.async_.asyncio.v2 import Proxy
+            from python_socks import ProxyError
+            client = Proxy.from_url(local["server"])
+            with pytest.raises(ProxyError):
+                await client.connect("127.0.0.1", 443)
+            assert received == []
+            monkeypatch.setattr(get_outbound_policy(), "_resolve", AsyncMock(return_value=("8.8.8.8",)))
+            stream = await client.connect("example.org", 443)
+            await stream.close()
+            assert received[0].startswith(b"CONNECT 8.8.8.8:443 HTTP/")
+        finally:
+            await relay.close()
