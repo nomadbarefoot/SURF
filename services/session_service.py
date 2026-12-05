@@ -36,6 +36,7 @@ from models.schemas import (
 )
 from utils.stealth import setup_stealth_mode
 from services.outbound_policy import OutboundPolicyError, OutboundResolutionError, get_outbound_policy
+from services.browser_egress import BrowserEgress
 from services.element_registry import element_registry
 from services.observation_script import LISTENER_INIT_SCRIPT
 
@@ -97,6 +98,7 @@ class SessionService:
     """Enhanced session management with connection pooling and monitoring"""
     
     def __init__(self):
+        self.egress = BrowserEgress()
         self.playwright = None
         self.browsers: Dict[str, Browser] = {}
         self.close_hooks: List[Callable[[str], None]] = []
@@ -651,6 +653,24 @@ class SessionService:
         return SessionConfig(**default_config)
 
     async def _create_browser_context(self, config: SessionConfig, session_id: str) -> BrowserContext:
+        upstream = None
+        proxy = config.proxy
+        if not get_settings().outbound_allow_private_networks:
+            upstream = BrowserEgress(proxy) if proxy else None
+            proxy = await (upstream or self.egress).proxy()
+        try:
+            context = await self._launch_context(config, session_id, proxy)
+        except BaseException:
+            if upstream:
+                await upstream.close()
+            raise
+        if upstream:
+            async def release_proxy(*_):
+                await upstream.close()
+            context.once("close", release_proxy)
+        return context
+
+    async def _launch_context(self, config: SessionConfig, session_id: str, proxy) -> BrowserContext:
         """Create a browser context using a persistent headed profile by default."""
         if self._enum_value(config.mode) == SessionMode.FETCH_ONLY.value:
             raise ConfigurationError("session_mode", "fetch_only sessions do not create browser contexts yet")
@@ -671,6 +691,9 @@ class SessionService:
                 f"--window-size={width},{height}",
             ])
 
+        if browser_type == "chromium" and not get_settings().outbound_allow_private_networks:
+            launch_args.append("--proxy-bypass-list=<-loopback>")
+
         context_options = {
             "headless": not config.headed,
             "viewport": config.viewport,
@@ -683,8 +706,8 @@ class SessionService:
         }
         if config.user_agent:
             context_options["user_agent"] = config.user_agent
-        if config.proxy:
-            context_options["proxy"] = config.proxy
+        if proxy:
+            context_options["proxy"] = proxy
 
         browser_api = getattr(self.playwright, browser_type)
 
@@ -728,8 +751,8 @@ class SessionService:
         }
         if config.user_agent:
             new_context_options["user_agent"] = config.user_agent
-        if config.proxy:
-            new_context_options["proxy"] = config.proxy
+        if proxy:
+            new_context_options["proxy"] = proxy
         return await self.browsers[browser_type].new_context(**new_context_options)
 
     def start_navigation_snapshot(self, session: SessionData) -> Dict[str, Any]:
@@ -1072,6 +1095,7 @@ class SessionService:
                 await self.playwright.stop()
             except Exception as e:
                 logger.debug("Playwright already stopped during runtime shutdown", error=str(e))
+        await self.egress.close()
         self.browsers.clear()
         self.playwright = None
         self.adblock_service = None

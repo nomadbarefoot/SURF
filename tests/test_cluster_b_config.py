@@ -109,7 +109,7 @@ def session_api_with_proxy(session):
     return app, service
 
 
-async def test_trusted_proxy_reaches_playwright_context_options():
+async def test_trusted_proxy_reaches_playwright_context_options(allow_private_networks):
     service = SessionService()
     service.playwright = Mock()
     service.browser = AsyncMock()
