@@ -3,6 +3,7 @@ services:
     build: .
     image: surf:1.0.0
     container_name: surf
+    restart: unless-stopped
     ports:
       - "127.0.0.1:17777:17777"
     env_file:
@@ -57,6 +58,7 @@ services:
     profiles: ["searxng"]
     image: docker.io/searxng/searxng:latest@sha256:268fdb05efbb7b4fdc5957a20c42389bfb1b1b27b5eddeb98f75ec80c45b960f
     container_name: surf-searxng
+    restart: unless-stopped
     env_file:
       - .env.docker
     environment:
@@ -97,6 +99,7 @@ services:
     image: ghcr.io/ggml-org/llama.cpp:server-b12030@sha256:e67d88af487390098c76d7982b1761484339fa147b7e41d3c64ae1318759f78b
     profiles: ["embeddings"]
     container_name: surf-embeddings
+    restart: unless-stopped
     command:
       - "-hf"
       - "${SURF_EMBEDDING_HF_MODEL:-nomic-ai/nomic-embed-text-v1.5-GGUF:Q8_0}"
@@ -133,6 +136,7 @@ services:
 
   valkey:
     profiles: ["searxng"]
+    restart: unless-stopped
     image: docker.io/valkey/valkey:8.1-alpine@sha256:94365b275456ae14621001c03556c732b1d93a0cdeacc317d1bdd52eba680885
     command: ["valkey-server", "--save", "", "--appendonly", "no"]
     read_only: true
