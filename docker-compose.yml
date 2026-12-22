@@ -8,6 +8,8 @@ services:
       - "127.0.0.1:17777:17777"
     env_file:
       - .env.docker
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - SURF_HOST=0.0.0.0
       - SURF_PORT=17777
@@ -15,6 +17,7 @@ services:
       - SURF_MCP_ALLOWED_HOSTS=surf:17777
       # Profile keys come from env_file only. Interpolating them here blanks them
       # whenever compose runs without `--env-file .env.docker`.
+      - "SURF_LIVE_ALLOW_LOCAL=${SURF_LIVE_ALLOW_LOCAL:-false}"
       # Search: Exa (keyless by default, or SURF_EXA_API_KEY). SearXNG is an
       # optional self-hosted fallback: `--profile searxng`.
       - SURF_SEARXNG_BASE_URL=http://searxng:8080

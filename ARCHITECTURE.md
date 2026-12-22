@@ -239,7 +239,7 @@ Mounted routers:
 
 - `SessionService`: lazy Playwright startup, browser context creation, persistent profile leases, per-session operation locks, idle/hard-TTL cleanup, browser-runtime idle teardown, blocker counters.
 - `BrowserService`: page navigation, compact observations, interactions, screenshots, network capture, click downloads.
-- `FetchService`: bounded streaming via `httpx`, browser-context, `curl_cffi`, and optional `cloudscraper`; redirects are manual and revalidated.
+- `FetchService`: bounded streaming via `httpx`, browser-context, and `curl_cffi`; redirects are manual and revalidated.
 - `OutboundPolicy`: shared scheme, hostname, DNS, address-class, redirect, navigation, and browser-subresource validation.
 - `DownloadService`: sandboxed download persistence under `data/downloads`.
 - `AdblockService`: ABP-style filter loading and request-block decisions.

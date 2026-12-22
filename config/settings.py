@@ -195,6 +195,9 @@ class Settings(BaseSettings):
     outbound_dns_cache_ttl_seconds: float = Field(default=30.0)
     outbound_max_redirects: int = Field(default=5)
 
+    # Live view: local dev-server access, requires per-session allow_local too
+    live_allow_local: bool = Field(default=False)
+
     # Monitoring
     enable_metrics: bool = Field(default=True)
     metrics_port: int = Field(default=9090)

@@ -13,7 +13,7 @@ from contextlib import suppress
 from services.outbound_policy import OutboundPolicyError, get_outbound_policy
 
 
-async def _destination(reader):
+async def _destination(reader, allow_local=False):
     version, command, reserved, kind = await reader.readexactly(4)
     if (version, command, reserved) != (5, 1, 0):
         raise ValueError("Expected SOCKS5 CONNECT")
@@ -28,7 +28,7 @@ async def _destination(reader):
     else:
         raise ValueError("Invalid SOCKS address type")
     port = int.from_bytes(await reader.readexactly(2), "big")
-    return await get_outbound_policy().validate(f"http://{host}:{port}")
+    return await get_outbound_policy().validate(f"http://{host}:{port}", allow_local=allow_local)
 
 
 async def _pipe(reader, writer):
@@ -40,8 +40,9 @@ async def _pipe(reader, writer):
 
 
 class BrowserEgress:
-    def __init__(self, upstream_proxy=None):
+    def __init__(self, upstream_proxy=None, allow_local=False):
         self.upstream_proxy = upstream_proxy
+        self.allow_local = allow_local
         self.server = None
         self.clients = set()
         self.lock = asyncio.Lock()
@@ -96,7 +97,7 @@ class BrowserEgress:
                     writer.write(bytes([5, 255]))
                     return
                 writer.write(bytes([5, 0]))
-                target = await _destination(reader)
+                target = await _destination(reader, self.allow_local)
                 for address in target.addresses:
                     try:
                         remote, upstream = await self._connect(address, target.port)

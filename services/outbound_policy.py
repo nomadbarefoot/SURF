@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import socket
 import time
 from dataclasses import dataclass
@@ -33,6 +34,29 @@ class OutboundResolutionError(OutboundPolicyError):
         SurfException.__init__(self, message, error_code="OUTBOUND_DNS_RESOLUTION_FAILED")
 
 
+LOCAL_DEV_HOSTS = frozenset({"host.docker.internal", "localhost", "127.0.0.1", "[::1]", "::1"})
+
+
+def local_access_enabled(session_allow_local: bool) -> bool:
+    """Local dev hosts need both the per-session flag and the server env flag."""
+    return bool(session_allow_local) and bool(get_settings().live_allow_local)
+
+
+def running_in_docker() -> bool:
+    return os.path.exists("/.dockerenv")
+
+
+def rewrite_local_url(url: str) -> str:
+    """Inside docker, point localhost-style URLs at the host machine."""
+    if not running_in_docker():
+        return url
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}:
+        return url
+    netloc = "host.docker.internal" + (f":{parts.port}" if parts.port else "")
+    return parts._replace(netloc=netloc).geturl()
+
+
 @dataclass(frozen=True)
 class ValidatedTarget:
     url: str
@@ -54,6 +78,7 @@ class OutboundPolicy:
         url: str,
         *,
         allowed_schemes: Iterable[str] = ("http", "https"),
+        allow_local: bool = False,
     ) -> ValidatedTarget:
         settings = get_settings()
         if not url or len(url) > settings.max_url_length:
@@ -81,6 +106,9 @@ class OutboundPolicy:
             raise OutboundPolicyError("Outbound URL port is invalid")
 
         host_allowed = self._host_allowed(host, settings.outbound_allowed_hosts)
+        if allow_local and local_access_enabled(True) and host in LOCAL_DEV_HOSTS:
+            # Narrow live-view exception: named local dev hosts only.
+            host_allowed = True
         addresses = await self._resolve(host, port)
         if not addresses:
             raise OutboundResolutionError("Outbound hostname did not resolve")

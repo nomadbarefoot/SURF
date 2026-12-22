@@ -20,10 +20,6 @@ mcp==1.27.2
 PyYAML==6.0.4
 yt-dlp[default,deno]==2026.10.26
 
-# Optional compatibility backend for some Cloudflare-fronted pages.
-# Install only when explicitly needed:
-# cloudscraper>=1.2.71
-
 # ==============================================================================
 # Logging & Monitoring (Required)
 # ==============================================================================

@@ -35,7 +35,10 @@ from models.schemas import (
     StealthStrategy
 )
 from utils.stealth import setup_stealth_mode
-from services.outbound_policy import OutboundPolicyError, OutboundResolutionError, get_outbound_policy
+from services.outbound_policy import (
+    OutboundPolicyError, OutboundResolutionError, get_outbound_policy,
+    local_access_enabled, rewrite_local_url,
+)
 from services.browser_egress import BrowserEgress
 from services.element_registry import element_registry
 from services.observation_script import LISTENER_INIT_SCRIPT
@@ -47,7 +50,7 @@ CALLER_SESSION_CONFIG_KEYS = frozenset({
     "viewport", "user_agent", "headed", "background_headed", "silent", "stealth",
     "block_resources",
     "block_mode", "content_mode", "profile_id", "persist_profile", "timeout",
-    "locale", "timezone_id",
+    "locale", "timezone_id", "live", "allow_local",
 })
 
 
@@ -273,6 +276,9 @@ class SessionService:
                 await context.add_init_script(self._route_tracking_script())
                 # Record dynamically attached listeners on every browser engine.
                 await context.add_init_script(LISTENER_INIT_SCRIPT)
+                if config.live:
+                    from services.live_view_service import install_highlighter
+                    await install_highlighter(context, session_data)
 
                 # Create page
                 page = context.pages[0] if context.pages else await context.new_page()
@@ -657,7 +663,8 @@ class SessionService:
         upstream = None
         proxy = config.proxy
         if not get_settings().outbound_allow_private_networks:
-            upstream = BrowserEgress(proxy) if proxy else None
+            local = local_access_enabled(config.allow_local)
+            upstream = BrowserEgress(proxy, allow_local=local) if (proxy or local) else None
             proxy = await (upstream or self.egress).proxy()
         try:
             context = await self._launch_context(config, session_id, proxy)
@@ -882,11 +889,14 @@ class SessionService:
 
         decision = {"blocked": False, "reason": "allowed"}
         scheme = urlsplit(request.url).scheme.lower()
+        local = local_access_enabled(getattr(session.config, "allow_local", False))
+        rewritten = rewrite_local_url(request.url) if local else request.url
         if scheme not in {"data", "blob", "about"}:
             try:
                 await get_outbound_policy().validate(
-                    request.url,
+                    rewritten,
                     allowed_schemes=("http", "https", "ws", "wss"),
+                    allow_local=local,
                 )
             except OutboundResolutionError:
                 decision = {"blocked": True, "reason": "dns_resolution"}
@@ -945,7 +955,10 @@ class SessionService:
             stats["allowed_by_reason"][decision.get("reason", "allowed")] = (
                 stats["allowed_by_reason"].get(decision.get("reason", "allowed"), 0) + 1
             )
-            await route.continue_()
+            if rewritten != request.url:
+                await route.continue_(url=rewritten)
+            else:
+                await route.continue_()
 
     def _route_source_url(self, route) -> str:
         try:

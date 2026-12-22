@@ -18,7 +18,7 @@ from core.foundation import (
     RequestIDMiddleware,
     cleanup_services
 )
-from controllers import browser_controller, session_controller, health_controller, fetch_controller, download_controller, artifact_controller, search_controller, finance_controller, youtube_controller, browse_controller
+from controllers import browser_controller, session_controller, health_controller, fetch_controller, download_controller, artifact_controller, search_controller, finance_controller, youtube_controller, browse_controller, live_controller
 from utils.logging import configure_logging
 from surfctl import PROFILE_TOOLS, build_mcp_server
 
@@ -124,6 +124,7 @@ app.add_middleware(HostAllowlistMiddleware)
 
 # Include routers
 app.include_router(session_controller.router, prefix="/sessions", tags=["Sessions"])
+app.include_router(live_controller.router, prefix="/sessions", tags=["Live View"])
 app.include_router(browser_controller.router, prefix="/browser", tags=["Browser Operations"])
 app.include_router(fetch_controller.router, prefix="/fetch", tags=["HTTP Fetch"])
 app.include_router(download_controller.router, prefix="/downloads", tags=["Downloads"])

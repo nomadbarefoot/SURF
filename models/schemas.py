@@ -81,7 +81,6 @@ class FetchBackend(str, Enum):
     AUTO = "auto"
     HTTPX = "httpx"
     CURL_CFFI = "curl_cffi"
-    CLOUDSCRAPER = "cloudscraper"
     BROWSER = "browser"
 
 
@@ -1067,6 +1066,13 @@ class SessionConfig(BaseModel):
     timezone_id: str = Field(default="Asia/Kolkata", description="Browser timezone ID")
     proxy: Optional[Dict[str, Any]] = Field(
         default=None, description="Proxy server options for the context"
+    )
+    live: bool = Field(
+        default=False, description="Inject the live-view text highlighter"
+    )
+    allow_local: bool = Field(
+        default=False,
+        description="Opt in to local dev-server hosts (needs SURF_LIVE_ALLOW_LOCAL)",
     )
 
     class Config:

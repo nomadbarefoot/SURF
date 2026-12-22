@@ -1,6 +1,4 @@
 """One-off HTTP fetch service for Surf Browser Service."""
-import asyncio
-import ipaddress
 import time
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit, parse_qsl
@@ -163,10 +161,6 @@ class FetchService:
         if selected_backend == FetchBackend.CURL_CFFI.value:
             return await self._request_curl_cffi(
                 method, url, headers, params, body, json_body, timeout, cookies, impersonate, target
-            )
-        if selected_backend == FetchBackend.CLOUDSCRAPER.value:
-            return await self._request_cloudscraper(
-                method, url, headers, params, body, json_body, timeout, cookies
             )
         return await self._request_httpx(
             method, url, headers, params, body, json_body, timeout, cookies, target
@@ -346,76 +340,6 @@ class FetchService:
                 raise limit_error
             self._enforce_content_length(response.headers)
             return self._format_response(response.status_code, response.url, response.headers, bytes(content))
-
-    async def _request_cloudscraper(
-        self,
-        method: str,
-        url: str,
-        headers: Optional[Dict[str, str]],
-        params: Optional[Dict[str, Any]],
-        body: Optional[Any],
-        json_body: Optional[Any],
-        timeout: int,
-        cookies: Optional[List[Dict[str, Any]]]
-    ) -> Dict[str, Any]:
-        try:
-            import cloudscraper
-        except ImportError as e:
-            raise BrowserOperationError("fetch", "cloudscraper backend requested but cloudscraper is not installed") from e
-
-        def run_request():
-            scraper = cloudscraper.create_scraper()
-            scraper.trust_env = False
-            response = scraper.request(
-                method.upper(),
-                url,
-                headers=headers,
-                params=params,
-                data=body,
-                json=json_body,
-                timeout=timeout / 1000,
-                cookies=self._cookie_dict(cookies),
-                allow_redirects=False,
-                stream=True,
-            )
-            try:
-                # requests/urllib3 do not expose a stable pinned-resolver API.
-                # Check the connected socket where available, before consuming
-                # the body. This cannot prevent the initial request reaching a
-                # rebound destination, and some adapters expose no socket.
-                connection = getattr(response.raw, "_connection", None)
-                sock = getattr(connection, "sock", None)
-                if sock is not None:
-                    self._check_peer_address(url, sock.getpeername()[0])
-                self._enforce_content_length(response.headers)
-                content = bytearray()
-                for chunk in response.iter_content(chunk_size=65536):
-                    if chunk:
-                        self._extend_limited(content, chunk)
-                return self._format_response(response.status_code, response.url, response.headers, bytes(content))
-            finally:
-                response.close()
-                scraper.close()
-
-        return await asyncio.to_thread(run_request)
-
-    @staticmethod
-    def _check_peer_address(url: str, address: str) -> None:
-        from config import get_settings
-
-        settings = get_settings()
-        policy = get_outbound_policy()
-        host = (urlsplit(url).hostname or "").lower().rstrip(".")
-        if settings.outbound_allow_private_networks or policy._host_allowed(
-            host, settings.outbound_allowed_hosts
-        ):
-            return
-        try:
-            public = policy._is_public(str(ipaddress.ip_address(address)))
-        except ValueError:
-            public = False
-        if not public:
-            raise OutboundPolicyError("Outbound connection reached a non-public peer address")
 
     def _format_response(self, status: int, url: str, headers: Any, content: Any) -> Dict[str, Any]:
         from config import get_settings

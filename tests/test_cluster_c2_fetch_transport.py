@@ -1,7 +1,6 @@
 """Pinned egress, TLS identity and bounded response lifetime regression tests."""
 from types import SimpleNamespace
 import ssl
-import sys
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpcore
@@ -184,23 +183,6 @@ async def test_httpx_stream_stops_at_limit(monkeypatch):
             )
     assert chunks == [b"1234", b"56"]
     assert closed == [True]
-
-
-@pytest.mark.asyncio
-async def test_cloudscraper_rejects_private_peer_and_closes(deny_private_networks, monkeypatch):
-    monkeypatch.setattr(get_settings(), "outbound_allowed_hosts", [])
-    response = Mock()
-    response.raw._connection.sock.getpeername.return_value = ("127.0.0.1", 443)
-    scraper = Mock()
-    scraper.request.return_value = response
-    with patch.dict(sys.modules, {"cloudscraper": SimpleNamespace(create_scraper=lambda: scraper)}):
-        with pytest.raises(OutboundPolicyError):
-            await FetchService()._request_cloudscraper(
-                "GET", "https://rebind.example/start", None, None, None, None, 1000, None,
-            )
-    response.iter_content.assert_not_called()
-    response.close.assert_called_once()
-    scraper.close.assert_called_once()
 
 
 @pytest.mark.asyncio

@@ -328,7 +328,6 @@ Modes:
 - `httpx`: normal HTTP client.
 - `browser`: Playwright browser-context request sharing cookies with the active session.
 - `curl_cffi`: browser-like TLS/session fetches.
-- `cloudscraper`: optional backend if installed.
 
 Browser-context fetches are API calls made from the browser context; they reuse cookies but are not counted in page adblock metrics.
 
@@ -428,3 +427,27 @@ Use `surfctl.py mcp` as a stdio MCP server. MCP server instructions mark SURF as
 .venv/bin/python -m compileall main.py controllers services models config core utils examples
 .venv/bin/python examples/agent_usage.py
 ```
+
+## Live View (interactive browser card)
+
+Create the session with `config: {"live": true}` to inject the highlighter. Add `"allow_local": true` for local dev servers (also requires `SURF_LIVE_ALLOW_LOCAL=true`, default `false`; only `localhost`, `127.0.0.1`, `host.docker.internal` are exempted, and inside Docker `localhost`/`127.0.0.1` are rewritten to `host.docker.internal`; all other private targets stay blocked).
+
+**`WS /sessions/{session_id}/live`** — requires a `browse` or `ui` profile key: `Authorization: Bearer <key>`, or for browsers subprotocols `["surf.live.v1", "bearer.<key>"]`. Host and Origin allowlists apply. Optional query: `maxWidth, maxHeight, quality, everyNthFrame`. Closing the socket stops the screencast and detaches CDP; the session stays open. Activity touches the session so idle reaping skips watched sessions. Close code `4404` = unknown session.
+
+Server → client:
+- binary: one JPEG, always preceded by `{"type":"frame","seq","width","height","offsetTop","pageScaleFactor","scrollOffsetX","scrollOffsetY"}`
+- `{"type":"nav_state","url","title","canGoBack","canGoForward"}`; `{"type":"loading","loading":bool}`
+- `{"type":"highlights","highlights":[{"url","title","text"}]}`; `{"type":"selection","text"}`; `{"type":"pong"}`
+- `{"type":"error","code","message"}` (`invalid_message`, `outbound_blocked`, `nav_failed`, `dispatch_failed`)
+
+Client → server (JSON text, ≤64 KiB; coordinates are CSS px in the page viewport; `modifiers` ⊂ `Alt|Control|Meta|Shift`):
+- `{"type":"mouse","action":"move|down|up","x","y","button":"left|middle|right","clickCount":1,"modifiers":[]}`
+- `{"type":"wheel","x","y","deltaX","deltaY"}`
+- `{"type":"key","action":"down|up","key","code","text","modifiers":[]}` (Ctrl/Cmd + A/C/X/V/Z/Y map to editing commands)
+- `{"type":"insert_text","text"}`
+- `{"type":"nav","action":"goto|back|forward|reload|stop","url"}` (goto is checked by the outbound policy)
+- `{"type":"viewport","width","height","deviceScaleFactor"}`
+- `{"type":"screencast","action":"start|stop","maxWidth","maxHeight","quality","everyNthFrame"}`
+- `{"type":"selection"}`, `{"type":"highlights"}`, `{"type":"ping"}`
+
+**Highlights.** Select text and press `H` (or click the floating "Highlight" button); `H` on an existing highlight removes it. Painted with the CSS Custom Highlight API (`#ffd54f`). `GET /sessions/{id}/highlights` → `[{"url","title","text"}]`; `DELETE /sessions/{id}/highlights` clears; `GET /sessions/{id}/selection` → `{"text"}`.
