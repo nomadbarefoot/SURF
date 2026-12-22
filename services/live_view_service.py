@@ -37,12 +37,20 @@ HIGHLIGHTER_JS = r"""
     sheet.replaceSync('::highlight(surf-hl){background-color:#ffd54f;color:#000}');
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
   } catch (e) {}
+  const CTX = 32, RETRY_MS = 10000;
   let seq = 0, btn = null;
+  let pending = [];       // stored highlights whose text is not on the page (yet)
+  let restored = false;   // never report before restoring: an empty report deletes
+  let observer = null, timer = 0, stopTimer = 0, visit = 0;
+  const pageUrl = () => location.href.split('#')[0];
+  let currentUrl = pageUrl();
   const report = () => {
+    if (!restored) return;
     try {
       if (window.__surfHighlightReport) window.__surfHighlightReport({
         url: location.href, title: document.title,
-        highlights: items.map(i => ({id: i.id, text: i.text})),
+        highlights: [...items, ...pending].map(
+          i => ({id: i.id, text: i.text, before: i.before, after: i.after, start: i.start})),
       });
     } catch (e) {}
   };
@@ -51,6 +59,85 @@ HIGHLIGHTER_JS = r"""
     a.compareBoundaryPoints(Range.START_TO_END, b) > 0;
   const drop = (it) => {
     hl.delete(it.range); items.splice(items.indexOf(it), 1);
+  };
+  // Concatenated page text plus the offset of each text node within it.
+  const textIndex = () => {
+    const nodes = []; let full = '';
+    if (document.body) {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+        acceptNode: n => n.parentElement && n.parentElement.closest('script,style,noscript,[data-surf-hl-btn]')
+          ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+      });
+      while (walker.nextNode()) {
+        nodes.push({node: walker.currentNode, start: full.length});
+        full += walker.currentNode.data;
+      }
+    }
+    return {nodes, full};
+  };
+  const anchor = (range, text) => {
+    const {nodes, full} = textIndex();
+    const first = nodes.find(n => range.intersectsNode(n.node) &&
+      !(n.node === range.startContainer && range.startOffset === n.node.length));
+    if (!first) return {before: '', after: '', start: 0};
+    const from = first.start + (first.node === range.startContainer ? range.startOffset : 0);
+    const start = Math.max(0, full.indexOf(text, from));
+    const end = start + text.length;
+    return {before: full.slice(Math.max(0, start - CTX), start), after: full.slice(end, end + CTX), start};
+  };
+  // Best occurrence: most matching context, then closest to the original offset.
+  const locate = (it, {nodes, full}) => {
+    let best = -1, bestScore = -1, bestGap = Infinity;
+    for (let at = full.indexOf(it.text); at >= 0; at = full.indexOf(it.text, at + 1)) {
+      const end = at + it.text.length;
+      const score = (full.slice(Math.max(0, at - CTX), at) === it.before ? 1 : 0) +
+        (full.slice(end, end + CTX) === it.after ? 1 : 0);
+      const gap = Math.abs(at - it.start);
+      if (score > bestScore || (score === bestScore && gap < bestGap)) {
+        best = at; bestScore = score; bestGap = gap;
+      }
+    }
+    if (best < 0) return null;
+    const end = best + it.text.length;
+    const a = nodes.findLast(n => n.start <= best), b = nodes.findLast(n => n.start < end);
+    const range = document.createRange();
+    range.setStart(a.node, best - a.start);
+    range.setEnd(b.node, end - b.start);
+    return range;
+  };
+  const paint = () => {
+    // A re-render collapses live ranges; queue those to be found again.
+    items.filter(i => i.range.collapsed).forEach(i => { drop(i); pending.push(i); });
+    if (!pending.length) return;
+    const index = textIndex();
+    pending = pending.filter(it => {
+      const range = locate(it, index);
+      if (!range) return true;
+      it.range = range; items.push(it); hl.add(range);
+      return false;
+    });
+  };
+  const stopWatching = () => {
+    if (observer) observer.disconnect();
+    clearTimeout(timer); clearTimeout(stopTimer);
+    observer = null; timer = 0;
+  };
+  const restore = async () => {
+    const mine = ++visit;
+    restored = false; stopWatching();
+    items.slice().forEach(drop); pending = [];
+    let stored;
+    try { stored = await window.__surfHighlightRestore(); } catch (e) { stored = null; }
+    if (mine !== visit) return;
+    pending = (stored || []).map(h => ({...h, id: 'h' + (++seq)}));
+    restored = true;
+    if (!pending.length) return;
+    paint(); report();
+    observer = new MutationObserver(() => {
+      if (!timer) timer = setTimeout(() => { timer = 0; paint(); }, 200);
+    });
+    observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
+    stopTimer = setTimeout(stopWatching, RETRY_MS);
   };
   const editable = (el) => !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
   const toggle = () => {
@@ -68,7 +155,8 @@ HIGHLIGHTER_JS = r"""
     const text = r.toString().trim();
     if (!text) return false;
     const range = r.cloneRange();
-    items.push({id: 'h' + (++seq), range, text: text.slice(0, 20000)});
+    const kept = text.slice(0, 20000);
+    items.push({id: 'h' + (++seq), range, text: kept, ...anchor(range, kept)});
     hl.add(range);
     sel.removeAllRanges();
     report();
@@ -102,14 +190,19 @@ HIGHLIGHTER_JS = r"""
     }
   }, true);
   window.__surfHL = {
-    clear() { items.slice().forEach(drop); report(); },
+    clear() { items.slice().forEach(drop); pending = []; report(); },
     selection() { const s = getSelection(); return s ? s.toString() : ''; },
   };
-  addEventListener('DOMContentLoaded', report);
+  addEventListener('DOMContentLoaded', restore);
+  // Single-page apps change URL without a load; swap to that URL's highlights.
+  if (window.navigation) navigation.addEventListener('currententrychange', () => {
+    if (pageUrl() !== currentUrl) { currentUrl = pageUrl(); if (document.readyState !== 'loading') restore(); }
+  });
 })();
 """
 
 _MAX_HIGHLIGHTS_PER_URL = 500
+_CONTEXT_CHARS = 32
 _listeners: Dict[str, set] = {}
 
 
@@ -120,8 +213,8 @@ def _norm_url(url: str) -> str:
 def get_highlights(session) -> List[Dict[str, str]]:
     store = session.metadata.get("highlights", {})
     return [
-        {"url": url, "title": entry["title"], "text": text}
-        for url, entry in store.items() for text in entry["texts"]
+        {"url": url, "title": entry["title"], "text": item["text"]}
+        for url, entry in store.items() for item in entry["items"]
     ]
 
 
@@ -129,7 +222,16 @@ async def install_highlighter(context, session) -> None:
     async def report(source, payload):
         _record_report(session, payload)
 
+    async def restore(source):
+        # Keyed on the real frame URL so a page cannot read another site's highlights.
+        frame = source["frame"]
+        if frame.parent_frame is not None:
+            return []
+        entry = session.metadata.get("highlights", {}).get(_norm_url(frame.url))
+        return entry["items"] if entry else []
+
     await context.expose_binding("__surfHighlightReport", report)
+    await context.expose_binding("__surfHighlightRestore", restore)
     await context.add_init_script(HIGHLIGHTER_JS)
 
 
@@ -138,14 +240,19 @@ def _record_report(session, payload: Any) -> None:
         return
     url = _norm_url(payload["url"])
     title = str(payload.get("title") or "")[:500]
-    texts = [
-        str(h["text"])[:20000]
+    items = [
+        {
+            "text": h["text"][:20000],
+            "before": str(h.get("before") or "")[:_CONTEXT_CHARS],
+            "after": str(h.get("after") or "")[:_CONTEXT_CHARS],
+            "start": h["start"] if isinstance(h.get("start"), int) else 0,
+        }
         for h in (payload.get("highlights") or [])[:_MAX_HIGHLIGHTS_PER_URL]
         if isinstance(h, dict) and isinstance(h.get("text"), str)
     ]
     store = session.metadata.setdefault("highlights", {})
-    if texts:
-        store[url] = {"title": title, "texts": texts}
+    if items:
+        store[url] = {"title": title, "items": items}
     else:
         store.pop(url, None)
     event = {"type": "highlights", "highlights": get_highlights(session)}
@@ -155,7 +262,7 @@ def _record_report(session, payload: Any) -> None:
 
 
 async def clear_highlights(session) -> int:
-    count = sum(len(e["texts"]) for e in session.metadata.get("highlights", {}).values())
+    count = sum(len(e["items"]) for e in session.metadata.get("highlights", {}).values())
     session.metadata["highlights"] = {}
     for page in list((session.pages or {}).values()) or [session.page]:
         with suppress(Exception):

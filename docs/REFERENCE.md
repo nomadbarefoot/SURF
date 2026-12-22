@@ -488,4 +488,4 @@ Client → server (JSON text, ≤64 KiB; coordinates are CSS px in the page view
 - `{"type":"screencast","action":"start|stop","maxWidth","maxHeight","quality","everyNthFrame"}`
 - `{"type":"selection"}`, `{"type":"highlights"}`, `{"type":"ping"}`
 
-**Highlights.** Select text and press `H` (or click the floating "Highlight" button); `H` on an existing highlight removes it. Painted with the CSS Custom Highlight API (`#ffd54f`). `GET /sessions/{id}/highlights` → `[{"url","title","text"}]`; `DELETE /sessions/{id}/highlights` clears; `GET /sessions/{id}/selection` → `{"text"}`.
+**Highlights.** Select text and press `H` (or click the floating "Highlight" button); `H` on an existing highlight removes it. Painted with the CSS Custom Highlight API (`#ffd54f`). Highlights are kept per URL (ignoring `#fragment`) for the life of the session and repainted after reload, navigation, and single-page-app route changes; text that is no longer on the page stays listed but unpainted. `GET /sessions/{id}/highlights` → `[{"url","title","text"}]`; `DELETE /sessions/{id}/highlights` clears; `GET /sessions/{id}/selection` → `{"text"}`.
