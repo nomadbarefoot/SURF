@@ -44,7 +44,8 @@ logger = structlog.get_logger()
 settings = get_settings()
 
 CALLER_SESSION_CONFIG_KEYS = frozenset({
-    "viewport", "user_agent", "headed", "silent", "stealth", "block_resources",
+    "viewport", "user_agent", "headed", "background_headed", "silent", "stealth",
+    "block_resources",
     "block_mode", "content_mode", "profile_id", "persist_profile", "timeout",
     "locale", "timezone_id",
 })

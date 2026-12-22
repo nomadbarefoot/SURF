@@ -194,3 +194,11 @@ def test_bridge_picks_credential_allowed_for_route():
     assert bridge.auth_profile("POST", "/browser/navigate") == "browse"
     assert bridge.auth_profile("POST", "/finance/macro") == "finance"
     assert bridge.auth_profile("POST", "/fetch/request") == "browse"
+
+
+def test_mcp_session_config_passes_http_caller_allowlist():
+    """browser_create_session must not send keys the /sessions/ route rejects."""
+    from services.session_service import validate_caller_session_config
+    from surfctl import session_config
+
+    validate_caller_session_config(session_config())
