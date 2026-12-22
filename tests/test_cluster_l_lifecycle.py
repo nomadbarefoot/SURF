@@ -21,7 +21,7 @@ def fake_context():
     return SimpleNamespace(
         pages=[page], route=AsyncMock(), route_web_socket=AsyncMock(),
         add_init_script=AsyncMock(), new_page=AsyncMock(side_effect=lambda: Mock(url="about:blank", close=AsyncMock())),
-        close=AsyncMock(),
+        close=AsyncMock(), on=Mock(),
     )
 
 

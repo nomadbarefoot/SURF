@@ -54,6 +54,9 @@ CALLER_SESSION_CONFIG_KEYS = frozenset({
 })
 
 
+DIALOG_HISTORY_LIMIT = 20
+
+
 def validate_caller_session_config(config: Dict[str, Any]) -> None:
     """Restrict untrusted HTTP config; server profile overrides remain trusted."""
     unknown = set(config) - CALLER_SESSION_CONFIG_KEYS
@@ -292,12 +295,20 @@ class SessionService:
                 session_data.active_page_id = initial_page_id
                 session_data.metadata["next_page_number"] = 1
                 self._wire_element_registry(session_id, initial_page_id, page)
+                page.on("close", lambda: self._forget_page(session_data, page))
+                # Tabs opened later (window.open, target=_blank, new_page) join the
+                # registry; routing and init scripts above are context-wide.
+                context.on("page", lambda new_page: self._adopt_page(session_data, new_page))
+                # One context listener resolves every dialog on every tab, so an
+                # unexpected alert can never block an operation.
+                context.on("dialog", lambda dialog: self._on_dialog(session_data, dialog))
 
                 stealth_strategy = self._enum_value(config.stealth_strategy)
                 if stealth_strategy == StealthStrategy.NONE.value:
                     pass
                 else:
-                    await setup_stealth_mode(page, strategy=stealth_strategy)
+                    # Context-wide so popups get the bundle before their first document.
+                    await setup_stealth_mode(context, strategy=stealth_strategy)
 
                 self.operation_locks[session_id] = asyncio.Lock()
                 if config.persist_profile:
@@ -537,20 +548,84 @@ class SessionService:
             if current >= max_pages:
                 raise ResourceLimitError("pages_per_session", max_pages, current)
 
-            number = session.metadata.get("next_page_number", 1)
-            session.metadata["next_page_number"] = number + 1
-            page_id = f"page_{number}"
             page = await session.context_obj.new_page()
-            if session.pages is None:
-                session.pages = {}
-                session.page_locks = {}
-            session.pages[page_id] = page
-            session.page_locks[page_id] = asyncio.Lock()
+            # The context "page" event may already have adopted it; this is idempotent.
+            page_id = self._adopt_page(session, page, enforce_limit=False)
             session.active_page_id = page_id
             session.page = page
             session.context.page_id = str(id(page))
-            self._wire_element_registry(session_id, page_id, page)
             return {"page_id": page_id, "active": True, "pages": list(session.pages.keys())}
+
+    def _adopt_page(self, session: SessionData, page: Page, enforce_limit: bool = True) -> Optional[str]:
+        """Register a new tab or popup without changing the selected tab."""
+        if session.pages is None:
+            session.pages = {}
+            session.page_locks = {}
+        for page_id, known in session.pages.items():
+            if known is page:
+                return page_id
+        if enforce_limit and len(session.pages) >= settings.max_pages_per_session:
+            session.metadata["closed_popups"] = session.metadata.get("closed_popups", 0) + 1
+            logger.warning("Popup closed: page limit reached", session_id=session.session_id)
+            asyncio.ensure_future(page.close())
+            return None
+        number = session.metadata.get("next_page_number", 1)
+        session.metadata["next_page_number"] = number + 1
+        page_id = f"page_{number}"
+        session.pages[page_id] = page
+        session.page_locks[page_id] = asyncio.Lock()
+        self._wire_element_registry(session.session_id, page_id, page)
+        page.on("close", lambda: self._forget_page(session, page))
+        return page_id
+
+    @staticmethod
+    def _forget_page(session: SessionData, page: Page) -> None:
+        """Drop a tab closed by the site (window.close) and keep a live tab selected."""
+        pages = session.pages or {}
+        page_id = next((pid for pid, known in pages.items() if known is page), None)
+        if page_id is None or len(pages) <= 1:
+            return
+        pages.pop(page_id)
+        (session.page_locks or {}).pop(page_id, None)
+        if session.active_page_id == page_id:
+            session.active_page_id = next(reversed(pages))
+            session.page = pages[session.active_page_id]
+            session.context.page_id = str(id(session.page))
+
+    @staticmethod
+    async def _on_dialog(session: SessionData, dialog) -> None:
+        """Resolve every dialog at once: an armed one-shot response, else the default.
+
+        The default dismisses, except beforeunload: dismissing that aborts navigation.
+        """
+        armed = session.metadata.pop("dialog_response", None) or {}
+        default = "accept" if dialog.type == "beforeunload" else "dismiss"
+        accept = armed.get("action", default) == "accept"
+        prompt_text = armed.get("prompt_text")
+        page_id = next(
+            (pid for pid, known in (session.pages or {}).items() if known is dialog.page), None
+        )
+        history = session.metadata.setdefault("dialogs", [])
+        history.append({
+            "type": dialog.type,
+            "message": (dialog.message or "")[:2000],
+            "default_value": (dialog.default_value or "")[:2000],
+            "page_id": page_id,
+            "action": "accept" if accept else "dismiss",
+            "armed": bool(armed),
+            "prompt_text": prompt_text if accept and dialog.type == "prompt" else None,
+            "timestamp_ms": int(time.time() * 1000),
+        })
+        del history[:-DIALOG_HISTORY_LIMIT]
+        try:
+            if accept and dialog.type == "prompt" and prompt_text is not None:
+                await dialog.accept(prompt_text)
+            elif accept:
+                await dialog.accept()
+            else:
+                await dialog.dismiss()
+        except Exception as exc:
+            logger.debug("Dialog already resolved", session_id=session.session_id, error=str(exc))
 
     @staticmethod
     def _wire_element_registry(session_id: str, page_id: str, page: Page) -> None:

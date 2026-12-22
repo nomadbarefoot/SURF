@@ -1,5 +1,8 @@
 """Enhanced browser operations service for Surf Browser Service"""
 import asyncio
+import base64
+import binascii
+import mimetypes
 import os
 import random
 import time
@@ -10,7 +13,10 @@ from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 import structlog
 
 from core.foundation import BrowserOperationError, ValidationError
-from models.schemas import SessionData, ExtractType, InteractionAction, WaitUntil
+from models.schemas import (
+    SessionData, ExtractType, InteractionAction, WaitUntil,
+    MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_TOTAL_BYTES,
+)
 from utils.helpers import random_delay, safe_click_with_retry, wait_for_network_idle
 from utils.stealth import get_random_headers, simulate_human_behavior, get_realistic_headers
 from utils.anti_detection import (
@@ -148,31 +154,198 @@ class BrowserService:
         async with asyncio.timeout(timeout / 1000):
             target = None
             target_kind = "active_element"
-            if handle:
-                page_id = session.active_page_id or "page_0"
-                record = element_registry.get(handle, session.session_id, page_id)
-                frame = self._frame_by_identity(page, record.frame_id)
-                if frame is None:
-                    raise BrowserOperationError("press_key", "Target frame unavailable")
-                locator = frame.locator(record.locator)
-                if await locator.count() != 1:
-                    raise BrowserOperationError("press_key", "Verified target is stale")
-                target = await locator.first.element_handle()
-                actual = await self._interaction_fingerprint(target) if target else {}
-                if target is None or any(actual.get(k, "") != v for k, v in record.fingerprint.items()):
-                    raise BrowserOperationError("press_key", "Verified target is stale")
-                target_kind = "handle"
-            elif selector:
-                locator = page.locator(selector)
-                count = await locator.count()
-                if count != 1:
-                    raise BrowserOperationError("press_key", f"Target matched {count} elements")
-                target = await locator.first.element_handle()
-                target_kind = "selector"
+            if handle or selector:
+                target = await self._resolve_target(session, page, selector, handle, "press_key")
+                target_kind = "handle" if handle else "selector"
             if target is not None:
                 await target.focus()
             await page.keyboard.press(key)
         return {"key": key, "target": target_kind, "focus_behavior": "target_focused" if target else "preserved", "timeout_ms": timeout}
+
+    async def _resolve_target(self, session: SessionData, page, selector: Optional[str], handle: Optional[str], operation: str):
+        """Resolve exactly one element from a verified handle or a unique selector."""
+        if handle:
+            page_id = session.active_page_id or "page_0"
+            record = element_registry.get(handle, session.session_id, page_id)
+            frame = self._frame_by_identity(page, record.frame_id)
+            if frame is None:
+                raise BrowserOperationError(operation, "Target frame unavailable")
+            locator = frame.locator(record.locator)
+            if await locator.count() != 1:
+                raise BrowserOperationError(operation, "Verified target is stale")
+            target = await locator.first.element_handle()
+            actual = await self._interaction_fingerprint(target) if target else {}
+            if target is None or any(actual.get(k, "") != v for k, v in record.fingerprint.items()):
+                raise BrowserOperationError(operation, "Verified target is stale")
+            return target
+        locator = page.locator(selector)
+        count = await locator.count()
+        if count != 1:
+            raise BrowserOperationError(operation, f"Target matched {count} elements")
+        return await locator.first.element_handle()
+
+    def _upload_payloads(self, files: List[Any]) -> List[Dict[str, Any]]:
+        """Decode bounded inline content or read sandboxed artifacts; never caller paths."""
+        payloads, total = [], 0
+        for index, spec in enumerate(files):
+            if spec.artifact_id:
+                path = self.artifact_service.path_for(spec.artifact_id)
+                record = self.artifact_service.get_download(spec.artifact_id)
+                if path.stat().st_size > MAX_UPLOAD_FILE_BYTES:
+                    raise ValidationError(f"files[{index}]", "Artifact exceeds the upload size limit")
+                data = path.read_bytes()
+                name = spec.name or record.get("filename") or path.name
+                mime = spec.mime_type or record.get("content_type")
+            else:
+                try:
+                    data = base64.b64decode(spec.content_base64, validate=True)
+                except (binascii.Error, ValueError):
+                    raise ValidationError(f"files[{index}]", "content_base64 is not valid base64")
+                name, mime = spec.name, spec.mime_type
+            if len(data) > MAX_UPLOAD_FILE_BYTES:
+                raise ValidationError(f"files[{index}]", "File exceeds the upload size limit")
+            total += len(data)
+            if total > MAX_UPLOAD_TOTAL_BYTES:
+                raise ValidationError("files", "Files exceed the total upload size limit")
+            mime = mime or mimetypes.guess_type(name)[0] or "application/octet-stream"
+            payloads.append({"name": name, "mimeType": mime, "buffer": data})
+        return payloads
+
+    async def upload_files(
+        self, session: SessionData, files: List[Any], selector: Optional[str] = None,
+        handle: Optional[str] = None, timeout: int = 30000,
+    ) -> Dict[str, Any]:
+        """Set files on one file input (or its label) in the selected tab."""
+        payloads = self._upload_payloads(files)
+        page = self._get_page_from_session(session)
+        async with asyncio.timeout(timeout / 1000):
+            target = await self._resolve_target(session, page, selector, handle, "file_upload")
+            await target.set_input_files(payloads, timeout=timeout)
+        return {
+            "target": "handle" if handle else "selector",
+            "count": len(payloads),
+            "files": [{"name": p["name"], "mime_type": p["mimeType"], "size_bytes": len(p["buffer"])} for p in payloads],
+            "page_id": session.active_page_id or "page_0",
+        }
+
+    async def handle_dialog(
+        self, session: SessionData, action: str = "status", prompt_text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Arm a one-shot response for the next dialog, clear it, or read recent dialogs.
+
+        Every dialog is resolved immediately by the session's context listener:
+        with the armed response if one is set, otherwise by dismissing it
+        (beforeunload is accepted, so navigation proceeds).
+        """
+        if action in {"accept", "dismiss"}:
+            session.metadata["dialog_response"] = {"action": action, "prompt_text": prompt_text}
+        elif action == "clear":
+            session.metadata.pop("dialog_response", None)
+        return {
+            "action": action,
+            "armed": session.metadata.get("dialog_response"),
+            "default_action": "dismiss (beforeunload: accept)",
+            "recent_dialogs": list(session.metadata.get("dialogs", [])),
+        }
+
+    async def manage_tabs(
+        self, session: SessionData, action: str = "list", page_id: Optional[str] = None,
+        url: Optional[str] = None, timeout: int = 30000,
+    ) -> Dict[str, Any]:
+        """List/new/select/close tabs; later operations act on the selected tab."""
+        sessions = self._session_service
+        result: Dict[str, Any] = {"action": action}
+        if action in {"select", "close"} and page_id not in (session.pages or {}):
+            raise ValidationError("page_id", f"Unknown tab: {page_id}")
+        if action == "new":
+            if url:  # Reject before opening a tab that would stay blank.
+                await get_outbound_policy().validate(url)
+            result.update(await sessions.create_page(session.session_id))
+            if url:
+                navigation = await self.navigate_to_url(session, url, WaitUntil.DOMCONTENTLOADED, timeout)
+                navigation.pop("document_body", None)
+                result["navigation"] = navigation
+        elif action == "select":
+            result.update(await sessions.switch_page(session.session_id, page_id))
+        elif action == "close":
+            if len(session.pages) <= 1:
+                raise ValidationError("page_id", "Cannot close the only tab")
+            result.update(await sessions.close_page(session.session_id, page_id))
+        if session.page is not None and action != "list":
+            session.context.url = session.page.url
+        tabs = []
+        for pid, tab in (session.pages or {}).items():
+            try:
+                title = await tab.title()
+            except Exception:
+                title = None
+            tabs.append({"page_id": pid, "active": pid == session.active_page_id, "url": tab.url, "title": title})
+        result.update({"active_page_id": session.active_page_id, "tabs": tabs, "closed_popups": session.metadata.get("closed_popups", 0)})
+        return result
+
+    async def navigate_back(
+        self, session: SessionData, wait_until: WaitUntil = WaitUntil.DOMCONTENTLOADED, timeout: int = 30000,
+    ) -> Dict[str, Any]:
+        """Go back one history entry in the selected tab; fail clearly without history."""
+        page = self._get_page_from_session(session)
+        before = page.url
+        can_go_back = await page.evaluate(
+            "() => (window.navigation && 'canGoBack' in window.navigation) ? window.navigation.canGoBack : null"
+        )
+        if can_go_back is False:
+            raise ValidationError("history", "No previous page in this tab's history")
+        element_registry.evict_page(session.session_id, session.active_page_id or "page_0")
+        wait = wait_until.value if isinstance(wait_until, WaitUntil) else str(wait_until)
+        response = await page.go_back(wait_until=wait, timeout=timeout)
+        if response is None and page.url == before:
+            raise ValidationError("history", "No previous page in this tab's history")
+        session.context.url = page.url
+        session.context.title = await page.title()
+        return {
+            "navigated": True,
+            "previous_url": before,
+            "url": page.url,
+            "title": session.context.title,
+            "status": response.status if response else None,
+            "same_document": response is None,
+            "page_id": session.active_page_id or "page_0",
+        }
+
+    async def drag(
+        self, session: SessionData, source_selector: Optional[str] = None, source_handle: Optional[str] = None,
+        target_selector: Optional[str] = None, target_handle: Optional[str] = None,
+        steps: int = 10, timeout: int = 30000,
+    ) -> Dict[str, Any]:
+        """Drag with real mouse input; Chromium/Firefox map this onto HTML5 drag-and-drop too."""
+        page = self._get_page_from_session(session)
+
+        async def center(element, label):
+            await element.scroll_into_view_if_needed(timeout=timeout)
+            box = await element.bounding_box()
+            if not box:
+                raise BrowserOperationError("drag", f"{label} element is not visible")
+            return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+        async with asyncio.timeout(timeout / 1000):
+            source = await self._resolve_target(session, page, source_selector, source_handle, "drag")
+            target = await self._resolve_target(session, page, target_selector, target_handle, "drag")
+            sx, sy = await center(source, "Source")
+            await page.mouse.move(sx, sy)
+            await page.mouse.down()
+            try:
+                # A small first move crosses typical drag-start thresholds.
+                await page.mouse.move(sx + 5, sy + 5, steps=2)
+                tx, ty = await center(target, "Target")
+                await page.mouse.move(tx, ty, steps=steps)
+            finally:
+                await page.mouse.up()
+        return {
+            "source": "handle" if source_handle else "selector",
+            "target": "handle" if target_handle else "selector",
+            "from": {"x": round(sx), "y": round(sy)},
+            "to": {"x": round(tx), "y": round(ty)},
+            "page_id": session.active_page_id or "page_0",
+        }
 
     async def resize_viewport(
         self, session: SessionData, width: int, height: int, timeout: int = 30000,
@@ -831,11 +1004,13 @@ class BrowserService:
         """Start bounded network response capture for a session."""
         page = self._get_page_from_session(session)
         filters = filters or {}
+        # Listen on the context when available so every tab and popup is captured.
+        emitter = getattr(session, "context_obj", None) or page
         capture = {
             "enabled": True,
             "filters": filters,
             "events": deque(maxlen=500),
-            "page": page,
+            "page": emitter,
             "tasks": set()
         }
         async def capture_response(response):
@@ -852,6 +1027,8 @@ class BrowserService:
                     "content_type": response.headers.get("content-type", ""),
                     "timestamp": time.time()
                 }
+                if emitter is not page:
+                    event["page_id"] = self._page_id_of(session, response)
                 if filters.get("include_body"):
                     event["body"] = await self._safe_response_body(response, filters.get("max_body_bytes", 65536))
                 capture["events"].append(event)
@@ -870,8 +1047,16 @@ class BrowserService:
             self._remove_network_listener(session, old_capture)
         capture["handler"] = handler
         self.network_captures[session.session_id] = capture
-        page.on("response", handler)
+        emitter.on("response", handler)
         return {"capturing": True, "session_id": session.session_id, "filters": filters}
+
+    @staticmethod
+    def _page_id_of(session: SessionData, response) -> Optional[str]:
+        try:
+            owner = response.frame.page
+        except Exception:
+            return None
+        return next((pid for pid, known in (session.pages or {}).items() if known is owner), None)
 
     async def stop_network_capture(self, session: SessionData) -> Dict[str, Any]:
         """Stop network capture for a session."""

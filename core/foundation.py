@@ -275,7 +275,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
 _UI_ONLY_BROWSER_PATHS = frozenset(
     {"/browser/press-key", "/browser/viewport", "/browser/interact", "/browser/batch",
-     "/browser/download/click"}
+     "/browser/download/click", "/browser/file-upload", "/browser/dialog",
+     "/browser/tabs", "/browser/back", "/browser/drag"}
 )
 
 

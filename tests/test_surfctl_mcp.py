@@ -72,8 +72,8 @@ async def test_profile_contracts_are_exact(profile):
     assert server.instructions == surfctl.profile_instructions(profile)
 
 
-def test_canonical_contract_has_32_unique_tools():
-    assert len(surfctl.TOOL_DESCRIPTIONS) == 32
+def test_canonical_contract_has_37_unique_tools():
+    assert len(surfctl.TOOL_DESCRIPTIONS) == 37
     assert set().union(*surfctl.PROFILE_TOOLS.values()) == set(surfctl.TOOL_DESCRIPTIONS)
 
 

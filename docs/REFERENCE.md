@@ -207,6 +207,44 @@ Browser:
 - `POST /browser/batch` (sequential operations on one session; 10-operation cap)
 - `POST /browser/extract-structured`
 - `POST /browser/detect-captcha`
+- `POST /browser/press-key`, `POST /browser/viewport`, `POST /browser/console`
+- `POST /browser/file-upload` (ui only)
+- `POST /browser/dialog` (ui only)
+- `POST /browser/tabs` (ui only)
+- `POST /browser/back` (ui only)
+- `POST /browser/drag` (ui only)
+
+UI-only page primitives (`ui` key required; `browse` keys get 403). They act on
+the session's selected tab and return 400 with a clear message for bad input:
+
+- `browser_file_upload` / `/browser/file-upload`: `selector` or `handle` of one
+  file input (or its label) plus `files`, each `{name, content_base64, mime_type?}`
+  or `{artifact_id, name?}` for an existing SURF download/artifact. Host or
+  container paths are never accepted (unknown keys such as `path` and names with
+  separators are rejected). Limits: 10 files, 5 MiB per file, 20 MiB total, and
+  inline content also counts against `SURF_MAX_REQUEST_SIZE`. `files: []` clears.
+- `browser_handle_dialog` / `/browser/dialog`: every `alert`, `confirm`,
+  `prompt`, and `beforeunload` dialog is resolved immediately by a session-wide
+  listener, so dialogs never hang a click or the session. Unarmed dialogs are
+  dismissed except `beforeunload`, which is accepted so navigation proceeds (arm `dismiss` to stay on the page). `action=accept|dismiss`
+  arms a one-shot response for the next dialog on any tab (`prompt_text` fills a
+  prompt on accept); `clear` disarms; `status` returns the armed response and the
+  last 20 dialogs (type, message, tab, action taken). Arm before the triggering
+  action, then check `recent_dialogs`.
+- `browser_tabs` / `/browser/tabs`: `action=list|new|select|close`. `new` opens
+  and selects a tab (optional `url`, checked by the outbound policy first);
+  `select`/`close` take a `page_id`; the only tab cannot be closed. Popups and
+  `target=_blank` pages are registered as tabs automatically but do not steal
+  selection; list and select them. Every tab shares the session's outbound
+  policy, request routing, init scripts, stealth bundle, and dialog listener;
+  network capture spans all tabs (events carry `page_id`) and console capture is
+  per selected tab. Beyond the per-session page cap, popups are closed and
+  counted in `closed_popups`. Element handles are tab-scoped.
+- `browser_navigate_back` / `/browser/back`: history back in the selected tab;
+  returns 400 `No previous page in this tab's history` when there is none.
+- `browser_drag` / `/browser/drag`: `source_selector|source_handle` onto
+  `target_selector|target_handle` using real mouse down/move/up (`steps`
+  intermediate moves), which drives both pointer-based and HTML5 drag-and-drop.
 
 Fetch:
 

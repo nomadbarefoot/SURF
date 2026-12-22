@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 import structlog
 
 from core.foundation import get_current_user, get_browser_service, get_session_service
-from core.foundation import BrowserOperationError, SessionNotFoundError, SessionBusyError, ValidationError
+from core.foundation import BrowserOperationError, ResourceLimitError, SessionNotFoundError, SessionBusyError, ValidationError
 from services.outbound_policy import OutboundPolicyError
 from services.request_guard import admit_request
 from models.schemas import (
@@ -18,6 +18,7 @@ from models.schemas import (
     BatchRequest, BatchOperationResponse, ExtractType, InteractionAction,
     ScrollRequest, ScrollResponse,
     KeyPressRequest, ConsoleCaptureRequest, ViewportResizeRequest,
+    FileUploadRequest, DialogRequest, TabsRequest, NavigateBackRequest, DragRequest,
 )
 from services.browser_service import BrowserService
 from services.session_service import SessionService
@@ -33,6 +34,15 @@ async def _active_page_operation(request, operation, method, browser_service, se
         return InteractResponse(success=True, data=result)
     except SessionNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ValidationError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"code": e.error_code, "message": e.message, "field": e.details.get("field")})
+    except OutboundPolicyError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=e.message)
+    except ResourceLimitError as e:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=e.message)
+    except BrowserOperationError as e:
+        logger.error(f"{operation} failed", error=str(e), session_id=request.session_id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"{operation} failed: {e.message}")
     except Exception as e:
         logger.error(f"{operation} failed", error=str(e), session_id=request.session_id)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"{operation} failed")
@@ -51,6 +61,33 @@ async def console_capture(request: ConsoleCaptureRequest, browser_service: Brows
 @router.post("/viewport", response_model=InteractResponse)
 async def resize_viewport(request: ViewportResizeRequest, browser_service: BrowserService = Depends(get_browser_service), session_service: SessionService = Depends(get_session_service), user: Dict[str, Any] = Depends(get_current_user)):
     return await _active_page_operation(request, "resize_viewport", lambda session: browser_service.resize_viewport(session, request.width, request.height, request.timeout), browser_service, session_service)
+
+
+@router.post("/file-upload", response_model=InteractResponse)
+async def file_upload(request: FileUploadRequest, browser_service: BrowserService = Depends(get_browser_service), session_service: SessionService = Depends(get_session_service), user: Dict[str, Any] = Depends(get_current_user)):
+    return await _active_page_operation(request, "file_upload", lambda session: browser_service.upload_files(session, request.files, request.selector, request.handle, request.timeout), browser_service, session_service)
+
+
+@router.post("/dialog", response_model=InteractResponse)
+async def handle_dialog(request: DialogRequest, browser_service: BrowserService = Depends(get_browser_service), session_service: SessionService = Depends(get_session_service), user: Dict[str, Any] = Depends(get_current_user)):
+    return await _active_page_operation(request, "handle_dialog", lambda session: browser_service.handle_dialog(session, request.action, request.prompt_text), browser_service, session_service)
+
+
+@router.post("/tabs", response_model=InteractResponse)
+async def manage_tabs(request: TabsRequest, browser_service: BrowserService = Depends(get_browser_service), session_service: SessionService = Depends(get_session_service), user: Dict[str, Any] = Depends(get_current_user)):
+    if request.url:
+        admit_request(url=request.url)
+    return await _active_page_operation(request, "tabs", lambda session: browser_service.manage_tabs(session, request.action, request.page_id, request.url, request.timeout), browser_service, session_service)
+
+
+@router.post("/back", response_model=InteractResponse)
+async def navigate_back(request: NavigateBackRequest, browser_service: BrowserService = Depends(get_browser_service), session_service: SessionService = Depends(get_session_service), user: Dict[str, Any] = Depends(get_current_user)):
+    return await _active_page_operation(request, "navigate_back", lambda session: browser_service.navigate_back(session, request.wait_until, request.timeout), browser_service, session_service)
+
+
+@router.post("/drag", response_model=InteractResponse)
+async def drag(request: DragRequest, browser_service: BrowserService = Depends(get_browser_service), session_service: SessionService = Depends(get_session_service), user: Dict[str, Any] = Depends(get_current_user)):
+    return await _active_page_operation(request, "drag", lambda session: browser_service.drag(session, request.source_selector, request.source_handle, request.target_selector, request.target_handle, request.steps, request.timeout), browser_service, session_service)
 
 
 @router.post("/navigate", response_model=NavigationResponse)

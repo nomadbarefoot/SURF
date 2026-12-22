@@ -38,6 +38,11 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "browser_press_key": "Press a keyboard key.",
     "browser_console": "Manage captured console messages.",
     "browser_resize": "Resize the browser viewport.",
+    "browser_file_upload": "Set files on a file input from inline base64 or a SURF artifact id.",
+    "browser_handle_dialog": "Arm accept/dismiss for the next dialog or read recent dialogs.",
+    "browser_tabs": "List, open, select or close tabs.",
+    "browser_navigate_back": "Go back in the selected tab's history.",
+    "browser_drag": "Drag one element onto another.",
     "browser_wait_for": "Wait for a page condition.",
     "browser_links": "List links on the current page.",
     "browser_take_screenshot": "Capture a page or element screenshot.",
@@ -689,6 +694,29 @@ def build_mcp_server(profile: str = "web", *, embedded: bool = False):
         @mcp.tool(**tool_metadata("browser_resize"))
         async def browser_resize(session_id: str, width: int, height: int, timeout: int = 30000) -> dict[str, Any]:
             return await app_call("POST", "/browser/viewport", {"session_id": session_id, "width": width, "height": height, "timeout": timeout})
+
+        @mcp.tool(**tool_metadata("browser_file_upload"))
+        async def browser_file_upload(session_id: str, files: list[dict[str, Any]], selector: str | None = None, handle: str | None = None, timeout: int = 30000) -> dict[str, Any]:
+            """files: [{name, content_base64, mime_type?}] or [{artifact_id, name?}]; [] clears."""
+            return await app_call("POST", "/browser/file-upload", {"session_id": session_id, "files": files, "selector": selector, "handle": handle, "timeout": timeout})
+
+        @mcp.tool(**tool_metadata("browser_handle_dialog"))
+        async def browser_handle_dialog(session_id: str, action: str = "status", prompt_text: str | None = None) -> dict[str, Any]:
+            """action: accept|dismiss arm the next dialog (one-shot); clear|status. Unarmed dialogs are dismissed, except beforeunload (accepted)."""
+            return await app_call("POST", "/browser/dialog", {"session_id": session_id, "action": action, "prompt_text": prompt_text})
+
+        @mcp.tool(**tool_metadata("browser_tabs"))
+        async def browser_tabs(session_id: str, action: str = "list", page_id: str | None = None, url: str | None = None, timeout: int = 30000) -> dict[str, Any]:
+            """action: list|new (optional url)|select|close (page_id). Other tools act on the selected tab."""
+            return await app_call("POST", "/browser/tabs", {"session_id": session_id, "action": action, "page_id": page_id, "url": url, "timeout": timeout})
+
+        @mcp.tool(**tool_metadata("browser_navigate_back"))
+        async def browser_navigate_back(session_id: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> dict[str, Any]:
+            return await app_call("POST", "/browser/back", {"session_id": session_id, "wait_until": wait_until, "timeout": timeout})
+
+        @mcp.tool(**tool_metadata("browser_drag"))
+        async def browser_drag(session_id: str, source_selector: str | None = None, source_handle: str | None = None, target_selector: str | None = None, target_handle: str | None = None, steps: int = 10, timeout: int = 30000) -> dict[str, Any]:
+            return await app_call("POST", "/browser/drag", {"session_id": session_id, "source_selector": source_selector, "source_handle": source_handle, "target_selector": target_selector, "target_handle": target_handle, "steps": steps, "timeout": timeout})
 
         @mcp.tool(**tool_metadata("browser_wait_for"))
         async def browser_wait_for(

@@ -1,7 +1,7 @@
 """Consolidated Pydantic schemas for Surf Browser Service"""
 
 from typing import Optional, Dict, Any, List, Union
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, validator, HttpUrl, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, validator, HttpUrl, field_validator, model_validator
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -346,6 +346,115 @@ class ViewportResizeRequest(BaseModel):
         if not v or not v.startswith("sess_"):
             raise ValueError("Invalid session ID format")
         return v
+
+
+# Upload bounds. Inline content is also capped by the global request-size limit.
+MAX_UPLOAD_FILES = 10
+MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024
+
+
+class _UiSessionRequest(BaseModel):
+    """Strict base for ui-only page primitives (unknown keys such as ``path`` are rejected)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(..., description="Session ID")
+    timeout: int = Field(default=30000, ge=100, le=60000)
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, v: str) -> str:
+        if not v or not v.startswith("sess_"):
+            raise ValueError("Invalid session ID format")
+        return v
+
+
+def _one_target(selector: Optional[str], handle: Optional[str], label: str) -> None:
+    if bool(selector) == bool(handle):
+        raise ValueError(f"Provide exactly one of {label}selector or {label}handle")
+
+
+class UploadFileSpec(BaseModel):
+    """One upload source: bounded inline base64 or an existing SURF artifact id. Never a path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    mime_type: Optional[str] = Field(default=None, max_length=200)
+    content_base64: Optional[str] = Field(default=None, max_length=(MAX_UPLOAD_FILE_BYTES + 2) // 3 * 4 + 4)
+    artifact_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,100}$")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and ("/" in v or "\\" in v or "\x00" in v or v.strip(". ") == ""):
+            raise ValueError("File name must be a bare file name, not a path")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_shape(self):
+        if (self.content_base64 is None) == (self.artifact_id is None):
+            raise ValueError("Provide exactly one of content_base64 or artifact_id")
+        if self.content_base64 is not None and not self.name:
+            raise ValueError("name is required for inline content")
+        return self
+
+
+class FileUploadRequest(_UiSessionRequest):
+    """Set files on one file input; an empty list clears the selection."""
+
+    selector: Optional[str] = Field(default=None, max_length=1000)
+    handle: Optional[str] = Field(default=None, max_length=200)
+    files: List[UploadFileSpec] = Field(default_factory=list, max_length=MAX_UPLOAD_FILES)
+
+    @model_validator(mode="after")
+    def _validate_shape(self):
+        _one_target(self.selector, self.handle, "")
+        return self
+
+
+class DialogRequest(_UiSessionRequest):
+    """Arm the response for the next JavaScript dialog, or read recent dialogs."""
+
+    action: str = Field(default="status", pattern="^(accept|dismiss|clear|status)$")
+    prompt_text: Optional[str] = Field(default=None, max_length=10000)
+
+
+class TabsRequest(_UiSessionRequest):
+    """List, open, select or close tabs in a session."""
+
+    action: str = Field(default="list", pattern="^(list|new|select|close)$")
+    page_id: Optional[str] = Field(default=None, pattern=r"^page_\d{1,6}$")
+    url: Optional[str] = Field(default=None, max_length=2048)
+
+    @model_validator(mode="after")
+    def _validate_shape(self):
+        if self.action in {"select", "close"} and not self.page_id:
+            raise ValueError(f"page_id is required for action={self.action}")
+        return self
+
+
+class NavigateBackRequest(_UiSessionRequest):
+    """Go back one entry in the selected tab's history."""
+
+    wait_until: WaitUntil = Field(default=WaitUntil.DOMCONTENTLOADED)
+
+
+class DragRequest(_UiSessionRequest):
+    """Drag one element onto another with real pointer input."""
+
+    source_selector: Optional[str] = Field(default=None, max_length=1000)
+    source_handle: Optional[str] = Field(default=None, max_length=200)
+    target_selector: Optional[str] = Field(default=None, max_length=1000)
+    target_handle: Optional[str] = Field(default=None, max_length=200)
+    steps: int = Field(default=10, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def _validate_shape(self):
+        _one_target(self.source_selector, self.source_handle, "source_")
+        _one_target(self.target_selector, self.target_handle, "target_")
+        return self
 
 
 class ScreenshotRequest(BaseModel):
