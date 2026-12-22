@@ -13,10 +13,8 @@ services:
       - SURF_PORT=17777
       - SURF_KEYLESS_WEB_ENABLED=true
       - SURF_MCP_ALLOWED_HOSTS=surf:17777
-      - "SURF_BROWSE_KEY=${SURF_BROWSE_KEY:-}"
-      - "SURF_UI_KEY=${SURF_UI_KEY:-}"
-      - "SURF_FINANCE_KEY=${SURF_FINANCE_KEY:-}"
-      - "SURF_OPS_KEY=${SURF_OPS_KEY:-}"
+      # Profile keys come from env_file only. Interpolating them here blanks them
+      # whenever compose runs without `--env-file .env.docker`.
       # Search: Exa (keyless by default, or SURF_EXA_API_KEY). SearXNG is an
       # optional self-hosted fallback: `--profile searxng`.
       - SURF_SEARXNG_BASE_URL=http://searxng:8080
