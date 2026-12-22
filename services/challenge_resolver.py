@@ -39,8 +39,13 @@ _STRONG_TYPE_MARKERS: Dict[str, List[str]] = {
         "enable javascript and cookies to continue",
         "needs to review the security of your connection",
     ],
-    "turnstile": ["verify you are human", "cf-turnstile"],
-    "recaptcha": ["i'm not a robot", "recaptcha challenge"],
+    "turnstile": [
+        "verify you are human",
+        "verifying you are human",
+        "prove you are human",
+        "cf-turnstile",
+    ],
+    "recaptcha": ["i'm not a robot", "i am not a robot", "recaptcha challenge"],
     "rate_limit": ["too many requests", "rate limit exceeded", "retry after"],
     "access_denied": [
         "access denied",
@@ -54,6 +59,7 @@ _STRONG_TYPE_MARKERS: Dict[str, List[str]] = {
         "robot challenge",
         "performing security verification",
         "additional security check",
+        "complete the security check",
     ],
 }
 
@@ -67,6 +73,9 @@ _WEAK_TYPE_MARKERS: Dict[str, List[str]] = {
     "hcaptcha": ["hcaptcha"],
     "access_denied": ["blocked"],
 }
+
+# Gates that classify() reports but that are not CAPTCHA-style challenges.
+_NON_CAPTCHA_TYPES = frozenset({"login_wall", "rate_limit"})
 
 # Real interstitials carry very little copy; genuine articles carry a lot.
 _INTERSTITIAL_MAX_TEXT_LENGTH = 1500
@@ -356,6 +365,43 @@ class ChallengeResolver:
             screenshot_artifact=screenshot,
             detail="Challenge ladder exhausted without clearing the gate.",
         )
+
+    async def detect(self) -> Tuple[bool, str]:
+        """Return (is_challenge, reason) for the whole page, without acting on it.
+
+        Short text alone is never evidence. A challenge needs a known phrase or a
+        visible widget, and on a long page the title must also look like a gate.
+        """
+        title, text = await self._snapshot()
+        widget = await self._has_visible_widget()
+        is_short = len(text) <= _INTERSTITIAL_MAX_TEXT_LENGTH
+        gate_title = any(m in title.lower() for m in _CHALLENGE_TITLE_MARKERS)
+
+        if is_short or widget or gate_title:
+            kind, indicators = self.classify(title, text, widget)
+            strong = any(
+                i in phrases for phrases in _STRONG_TYPE_MARKERS.values() for i in indicators
+            )
+            # A bare word ("blocked", a vendor name) needs a widget to back it up.
+            if kind and kind not in _NON_CAPTCHA_TYPES and (strong or widget):
+                return True, f"{kind} challenge: {', '.join(indicators)}"
+        if widget and is_short:
+            return True, "Challenge widget on a low-content page"
+        return False, "No CAPTCHA detected"
+
+    async def _has_visible_widget(self) -> bool:
+        """Like _has_challenge_widget, but ignores hidden and badge-only widgets."""
+        for selector in _CHALLENGE_WIDGET_SELECTORS:
+            try:
+                for element in (await self.page.locator(selector).all())[:5]:
+                    if await element.is_visible() and not await element.evaluate(
+                        "e => !!e.closest('.grecaptcha-badge')"
+                        " || (e.src || '').includes('size=invisible')"
+                    ):
+                        return True
+            except Exception:
+                continue
+        return False
 
     async def _has_challenge_widget(self) -> bool:
         """True when a known challenge widget is present in the DOM."""

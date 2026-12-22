@@ -7,7 +7,7 @@ import re
 import asyncio
 import hashlib
 import time
-from typing import Dict, Any, Optional, Tuple, Set
+from typing import Dict, Any, Optional, Set
 from dataclasses import dataclass
 from playwright.async_api import Page
 import structlog
@@ -217,73 +217,6 @@ class ContentProcessor:
             content_quality_score=quality_score,
             has_meaningful_content=has_meaningful_content
         )
-    
-    @staticmethod
-    async def detect_captcha_content(page: Page, content: str) -> Tuple[bool, str]:
-        """
-        Detect CAPTCHA content using multiple strategies
-        
-        Args:
-            page: Playwright page object
-            content: Extracted content
-            
-        Returns:
-            Tuple of (is_captcha, reason)
-        """
-        try:
-            # Content-based detection (primary method)
-            content_metrics = ContentProcessor.assess_content_quality(content)
-            
-            # Very low content length (likely CAPTCHA page or useless content)
-            if content_metrics.character_count < 500:
-                return True, f"Insufficient content length: {content_metrics.character_count} chars"
-            
-            # Check for specific CAPTCHA patterns only if content is suspiciously low
-            if content_metrics.character_count < 1000:
-                captcha_patterns = [
-                    'recaptcha', 'hcaptcha', 'cloudflare',
-                    'prove you are human', 'i am not a robot',
-                    'verify you are human', 'security challenge',
-                    'anti-bot', 'bot detection', 'access denied',
-                    'please complete the security check'
-                ]
-                
-                content_lower = content.lower()
-                captcha_pattern_found = any(
-                    pattern.lower() in content_lower 
-                    for pattern in captcha_patterns
-                )
-                
-                if captcha_pattern_found:
-                    return True, f"CAPTCHA pattern found in low-content page"
-            
-            # Check for CAPTCHA-specific DOM elements
-            captcha_elements = [
-                'iframe[src*="recaptcha"]',
-                'iframe[src*="hcaptcha"]', 
-                'div[class*="captcha"]',
-                'div[id*="captcha"]',
-                'div[class*="recaptcha"]',
-                'div[id*="recaptcha"]',
-                'div[class*="hcaptcha"]',
-                'div[id*="hcaptcha"]',
-                'div[class*="cloudflare"]',
-                'div[id*="cloudflare"]'
-            ]
-            
-            for selector in captcha_elements:
-                try:
-                    element = await page.query_selector(selector)
-                    if element:
-                        return True, f"CAPTCHA element found: {selector}"
-                except:
-                    continue
-            
-            return False, "No CAPTCHA detected"
-            
-        except Exception as e:
-            logger.error("CAPTCHA detection failed", error=str(e))
-            return False, f"Detection error: {str(e)}"
     
     @staticmethod
     def extract_structured_data(content: str, content_type: str = "general") -> Dict[str, Any]:

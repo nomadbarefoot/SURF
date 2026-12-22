@@ -26,6 +26,7 @@ from utils.site_memory import create_site_memory_manager
 from utils.semantic_chunker import SemanticChunker
 from config.settings import settings
 from services.outbound_policy import get_outbound_policy
+from services.challenge_resolver import ChallengeResolver
 from services.element_registry import element_registry
 from services.observation_script import (
     OBSERVATION_SCRIPT,
@@ -1835,7 +1836,7 @@ class BrowserService:
             content_metrics = ContentProcessor.assess_content_quality(text)
             
             # Detect CAPTCHA
-            is_captcha, captcha_reason = await ContentProcessor.detect_captcha_content(page, text)
+            is_captcha, captcha_reason = await ChallengeResolver(page).detect()
             
             return {
                 "text": text,
@@ -2186,7 +2187,7 @@ class BrowserService:
                 text = await ContentProcessor.extract_smart_content(page, 'body')
             
             # Detect CAPTCHA
-            is_captcha, reason = await ContentProcessor.detect_captcha_content(page, text)
+            is_captcha, reason = await ChallengeResolver(page).detect()
             
             return {
                 "data": {
